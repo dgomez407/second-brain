@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.14"
+# ///
 """Install and wire a zero-egress local SQLite FTS5 (BM25) MCP server.
 
 Materializes ``.gemini/mcp/local_wiki_mcp.py`` inside the target vault and
@@ -18,8 +21,6 @@ Example:
 
         uv run scripts/enable_local_search_mcp.py --target ./brain
 """
-
-from __future__ import annotations
 
 import argparse
 import json
@@ -50,26 +51,24 @@ def _clean_host_path() -> str:
 
 
 def detect_python_argv() -> list[str]:
-    """Discover the portable Python 3.10+ command prefix available on host ``PATH``."""
+    """Discover the portable Python 3.14+ command prefix available on host ``PATH``."""
     host_path = _clean_host_path()
     probe_env = os.environ.copy()
     probe_env["PATH"] = host_path
     probe_env.pop("MSYS_NO_PATHCONV", None)
     probe_env.pop("UV_RUN_RECURSION_DEPTH", None)
-    py_check = "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"
+    py_check = "import sys; raise SystemExit(0 if sys.version_info >= (3, 14) else 1)"
 
     candidates: list[list[str]] = [
         ["python"],
         ["python3"],
         ["python3.14"],
-        ["python3.13"],
-        ["python3.12"],
-        ["python3.11"],
-        ["python3.10"],
         ["py", "-3.14"],
         ["py", "-3"],
         ["uv", "run", "--no-project", "python"],
+        ["uv", "run", "--no-project", "--python", "3.14", "python"],
         ["uv", "run", "--no-project", "--no-config", "python"],
+        ["uv", "run", "--no-project", "--no-config", "--python", "3.14", "python"],
     ]
 
     for argv in candidates:
@@ -92,13 +91,17 @@ def detect_python_argv() -> list[str]:
 
 MCP_LINES = [
     "#!/usr/bin/env python3",
-    '"""Zero-dependency Python stdlib SQLite FTS5 (BM25) MCP server over stdio.',
+    "# /// script",
+    '# requires-python = ">=3.14"',
+    "# ///",
+    '"""Zero-dependency Python 3.14+ stdlib SQLite FTS5 (BM25) MCP server over stdio.',
     "",
     "Exposes the ``wiki_bm25_search`` JSON-RPC 2.0 tool across compiled",
     "``wiki/**/*.md`` pages using an ephemeral in-memory FTS5 index with",
     "Porter stemming and zero network egress (NIST SP 800-53 SC-7).",
     '"""',
     "",
+    "from contextlib import closing",
     "import json",
     "import sqlite3",
     "import sys",
@@ -141,13 +144,12 @@ MCP_LINES = [
     "        List of result dictionaries containing ``path``, ``title``,",
     "        ``excerpt``, and ``bm25_score``.",
     '    """',
-    "    conn = build_index(vault_root)",
-    "    rows = conn.execute(",
-    '        "SELECT path, title, snippet(wiki_fts, 2, \'[\', \']\', \' ... \', 24), bm25(wiki_fts) AS r "',
-    '        "FROM wiki_fts WHERE wiki_fts MATCH ? ORDER BY r LIMIT ?",',
-    "        (query, limit),",
-    "    ).fetchall()",
-    "    conn.close()",
+    "    with closing(build_index(vault_root)) as conn:",
+    "        rows = conn.execute(",
+    '            "SELECT path, title, snippet(wiki_fts, 2, \'[\', \']\', \' ... \', 24), bm25(wiki_fts) AS r "',
+    '            "FROM wiki_fts WHERE wiki_fts MATCH ? ORDER BY r LIMIT ?",',
+    "            (query, limit),",
+    "        ).fetchall()",
     '    return [{"path": r[0], "title": r[1], "excerpt": r[2], "bm25_score": round(r[3], 4)} for r in rows]',
     "",
     "def send(req_id, result=None, error=None) -> None:",
@@ -175,7 +177,9 @@ MCP_LINES = [
     "            continue",
     "        try:",
     "            req = json.loads(line)",
-    "        except (json.JSONDecodeError, RecursionError):",
+    "        except json.JSONDecodeError, RecursionError:",
+    "            continue",
+    "        if not isinstance(req, dict):",
     "            continue",
     '        method = req.get("method", "")',
     '        req_id = req.get("id")',
@@ -199,9 +203,12 @@ MCP_LINES = [
     "                }",
     "            }]})",
     '        elif method == "tools/call":',
-    '            args = req.get("params", {}).get("arguments", {})',
+    '            params = req.get("params")',
+    '            args = params.get("arguments", {}) if isinstance(params, dict) else {}',
+    "            if not isinstance(args, dict):",
+    "                args = {}",
     "            try:",
-    '                hits = search_wiki(vault_root, args.get("query", ""), int(args.get("limit", 8)))',
+    '                hits = search_wiki(vault_root, str(args.get("query", "")), int(args.get("limit", 8)))',
     '                send(req_id, {"content": [{"type": "text", "text": json.dumps(hits, indent=2)}]})',
     "            except Exception as exc:",
     '                send(req_id, {"content": [{"type": "text", "text": f"Search error: {exc}"}], "isError": True})',
@@ -220,7 +227,10 @@ def main() -> None:
     Exits with status code ``1`` if ``<target>/.gemini/settings.json`` does not
     exist (``bootstrap_vault.py`` must be run first).
     """
-    parser = argparse.ArgumentParser(description="Enable local SQLite FTS5 BM25 MCP server across LLM harnesses.")
+    parser = argparse.ArgumentParser(
+        description="Enable local SQLite FTS5 BM25 MCP server across LLM harnesses.",
+        suggest_on_error=True,
+    )
     parser.add_argument("--target", default="./brain", help="Path to vault root")
     args = parser.parse_args()
 

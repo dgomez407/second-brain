@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.14"
+# ///
 """Idempotent Second Brain vault materializer.
 
 Generates a provider-agnostic Open Knowledge Format (OKF) Markdown knowledge
 graph (`AGENTS.md`, thin provider adapters, `.agents/skills/`, `rules/`,
-`wiki/`, `inbox/`, `raw/`, and local security hooks) compatible with Python
-3.10+ and `uv run scripts/bootstrap_vault.py` on Windows, macOS, and Linux.
+`wiki/`, `inbox/`, `raw/`, and local security hooks) targeting Python 3.14+
+and `uv run scripts/bootstrap_vault.py` on Windows, macOS, and Linux.
 
 NIST SP 800-53 Rev. 5 Alignment:
     - ``AC-6``: Least-privilege directory/tool boundaries across Gemini and
       Claude settings plus the ``PreToolUse`` hook.
-    - ``SI-10``: Input validation and invisible/Bidi Unicode stripping for
-      untrusted ``raw/`` sources.
-    - ``AU-2`` / ``SI-7``: Append-only SHA-256 provenance logging in
-      ``.gemini/audit.jsonl``.
+    - ``SI-10``: Fail-closed ``os.path.ALLOW_MISSING`` path resolution,
+      PEP 750 ``t``-string XML framing, and invisible/Bidi Unicode stripping
+      for untrusted ``raw/`` sources.
+    - ``AU-2`` / ``SI-7``: Append-only ``uuid7`` + SHA-256 provenance logging
+      in ``.gemini/audit.jsonl``.
     - ``PT-2``: PII minimization governance for ``wiki/people/``.
 
 Example:
@@ -22,8 +26,6 @@ Example:
         uv run scripts/bootstrap_vault.py --target ./brain --force --no-git
 """
 
-from __future__ import annotations
-
 import argparse
 import json
 import os
@@ -31,11 +33,18 @@ import shutil
 import stat
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
-TODAY = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-NOW_UTC = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+TODAY = datetime.now(UTC).strftime("%Y-%m-%d")
+NOW_UTC = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
+# Build PEP 723 header dynamically so this generator script only has one block.
+HOOK_HEADER = (
+    "#!/usr/bin/env python3\n"
+    "# " + "/// script\n"
+    '# requires-python = ">=3.14"\n'
+    "# " + "///\n"
+)
 
 
 def _clean_host_path() -> str:
@@ -58,7 +67,7 @@ def _clean_host_path() -> str:
 
 
 def detect_python_argv() -> list[str]:
-    """Discover the portable Python 3.10+ command prefix available on host ``PATH``.
+    """Discover the portable Python 3.14+ command prefix available on host ``PATH``.
 
     Probes direct ``python`` / ``python3*`` binaries, the Windows ``py``
     launcher, and Astral ``uv`` in order while stripping ephemeral ``PATH``
@@ -69,20 +78,18 @@ def detect_python_argv() -> list[str]:
     probe_env["PATH"] = host_path
     probe_env.pop("MSYS_NO_PATHCONV", None)
     probe_env.pop("UV_RUN_RECURSION_DEPTH", None)
-    py_check = "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"
+    py_check = "import sys; raise SystemExit(0 if sys.version_info >= (3, 14) else 1)"
 
     candidates: list[list[str]] = [
         ["python"],
         ["python3"],
         ["python3.14"],
-        ["python3.13"],
-        ["python3.12"],
-        ["python3.11"],
-        ["python3.10"],
         ["py", "-3.14"],
         ["py", "-3"],
         ["uv", "run", "--no-project", "python"],
+        ["uv", "run", "--no-project", "--python", "3.14", "python"],
         ["uv", "run", "--no-project", "--no-config", "python"],
+        ["uv", "run", "--no-project", "--no-config", "--python", "3.14", "python"],
     ]
 
     for argv in candidates:
@@ -506,8 +513,7 @@ __pycache__/
 """,
         ".gemini/settings.json": build_gemini_settings(model_name, resolved_py_cmd),
         ".claude/settings.json": build_claude_settings(resolved_py_cmd),
-        ".gemini/hooks/pre_tool_guard.py": """#!/usr/bin/env python3
-\"\"\"NIST SP 800-53 AC-6 & SI-10 PreToolUse security boundary guard.
+        ".gemini/hooks/pre_tool_guard.py": HOOK_HEADER + """\"\"\"NIST SP 800-53 AC-6 & SI-10 PreToolUse security boundary guard.
 
 Reads a JSON tool-invocation payload from ``stdin`` (compatible with both
 Gemini CLI and Claude Code schemas) and denies writes to immutable ``raw/``
@@ -524,9 +530,10 @@ import json
 import os
 import re
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import Never
 
-PROTECTED_EXACT = {
+PROTECTED_EXACT = (
     "agents.md",
     "agents.local.md",
     "gemini.md",
@@ -536,18 +543,18 @@ PROTECTED_EXACT = {
     ".geminiignore",
     ".gitignore",
     ".mcp.json",
-}
+)
 PROTECTED_DIRS = (
-    "raw/",
-    ".agents/",
-    ".gemini/",
-    ".claude/",
-    ".github/",
-    ".cursor/",
-    ".windsurf/",
-    ".vscode/",
-    "rules/",
-    "skills/",
+    "raw",
+    ".agents",
+    ".gemini",
+    ".claude",
+    ".github",
+    ".cursor",
+    ".windsurf",
+    ".vscode",
+    "rules",
+    "skills",
 )
 WRITE_TOOL_NAMES = {
     "write_file",
@@ -578,7 +585,7 @@ BLOCKED_SHELL_PATTERNS = [
 ]
 
 
-def deny(reason: str) -> None:
+def deny(reason: str) -> Never:
     \"\"\"Emit a structured denial response and terminate with exit code 2.
 
     Args:
@@ -597,12 +604,20 @@ def main() -> None:
         sys.exit(0)
     try:
         payload = json.loads(raw_stdin)
-    except (json.JSONDecodeError, RecursionError):
+    except json.JSONDecodeError, RecursionError:
         deny("Malformed JSON input to PreToolUse hook.")
+    if not isinstance(payload, dict):
+        deny("Malformed JSON object in PreToolUse hook payload.")
 
-    tool_name = payload.get("tool_name") or payload.get("toolName", "")
+    tool_name = payload.get("tool_name") or payload.get("toolName") or ""
     tool_input = payload.get("tool_input") or payload.get("toolInput") or {}
-    vault_root = Path(os.environ.get("VAULT_ROOT", os.getcwd())).resolve()
+    if not isinstance(tool_name, str) or not isinstance(tool_input, dict):
+        deny("Malformed tool metadata in PreToolUse hook payload.")
+
+    try:
+        vault_root = Path(os.path.realpath(os.environ.get("VAULT_ROOT", os.getcwd()), strict=True))
+    except OSError:
+        deny("Unable to resolve VAULT_ROOT safely.")
 
     target_path_str = (
         tool_input.get("file_path")
@@ -611,22 +626,29 @@ def main() -> None:
         or ""
     )
 
-    if target_path_str and tool_name.lower() in WRITE_TOOL_NAMES:
-        resolved = (vault_root / target_path_str).resolve()
+    if isinstance(target_path_str, str) and target_path_str and tool_name.lower() in WRITE_TOOL_NAMES:
+        try:
+            resolved = Path(os.path.realpath(vault_root / target_path_str, strict=os.path.ALLOW_MISSING))
+        except OSError, ValueError:
+            deny(f"Unresolvable target path blocked: {target_path_str}")
         try:
             rel_path = resolved.relative_to(vault_root)
         except ValueError:
             deny(f"Path traversal outside vault root blocked: {target_path_str}")
 
-        rel_norm = str(rel_path).replace("\\\\", "/")
-        if rel_norm.lower() in PROTECTED_EXACT:
-            deny(f"Control-plane file '{rel_norm}' is immutable to the agent.")
-        for prefix in PROTECTED_DIRS:
-            if rel_norm.lower().startswith(prefix) or rel_norm.lower() == prefix.rstrip("/"):
-                deny(f"Directory '{prefix}' is Read-Only for agent operations.")
+        rel_posix = PurePosixPath(rel_path.as_posix())
+        if any(rel_posix.full_match(name, case_sensitive=False) for name in PROTECTED_EXACT):
+            deny(f"Control-plane file '{rel_posix}' is immutable to the agent.")
+        for protected_dir in PROTECTED_DIRS:
+            if rel_posix.full_match(protected_dir, case_sensitive=False) or rel_posix.full_match(
+                f"{protected_dir}/**", case_sensitive=False
+            ):
+                deny(f"Directory '{protected_dir}/' is Read-Only for agent operations.")
 
     command_str = tool_input.get("command") or tool_input.get("cmd") or ""
-    if command_str and any(k in tool_name.lower() for k in ("shell", "bash", "terminal", "command")):
+    if isinstance(command_str, str) and command_str and any(
+        k in tool_name.lower() for k in ("shell", "bash", "terminal", "command")
+    ):
         for pattern in BLOCKED_SHELL_PATTERNS:
             if re.search(pattern, command_str, flags=re.IGNORECASE):
                 deny(f"Blocked restricted shell command pattern: {pattern}")
@@ -638,24 +660,24 @@ def main() -> None:
 if __name__ == "__main__":
     main()
 """,
-        ".gemini/hooks/post_tool_audit.py": """#!/usr/bin/env python3
-\"\"\"NIST SP 800-53 AU-2 & SI-7 PostToolUse provenance logger.
+        ".gemini/hooks/post_tool_audit.py": HOOK_HEADER + """\"\"\"NIST SP 800-53 AU-2 & SI-7 PostToolUse provenance logger.
 
 Reads a JSON tool-execution payload from ``stdin``, computes the post-operation
 SHA-256 digest of any targeted file inside ``VAULT_ROOT``, and appends a JSON
-Lines record to ``.gemini/audit.jsonl``.
+Lines record with a time-ordered ``uuid7`` event ID to ``.gemini/audit.jsonl``.
 \"\"\"
 
 import hashlib
 import json
 import os
 import sys
-from datetime import datetime, timezone
+import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 
 
 def sha256_file(path: Path) -> str:
-    \"\"\"Compute the hex-encoded SHA-256 digest of a file in 64 KiB chunks.
+    \"\"\"Compute the hex-encoded SHA-256 digest of a file via ``hashlib.file_digest``.
 
     Args:
         path: Path to the file to hash.
@@ -666,11 +688,8 @@ def sha256_file(path: Path) -> str:
     \"\"\"
     if not path.is_file():
         return "N/A"
-    h = hashlib.sha256()
     with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 def main() -> None:
@@ -680,15 +699,19 @@ def main() -> None:
         sys.exit(0)
     try:
         payload = json.loads(raw_stdin)
-    except (json.JSONDecodeError, RecursionError):
+    except json.JSONDecodeError, RecursionError:
+        sys.exit(0)
+    if not isinstance(payload, dict):
         sys.exit(0)
 
-    vault_root = Path(os.environ.get("VAULT_ROOT", os.getcwd())).resolve()
+    vault_root = Path(os.path.realpath(os.environ.get("VAULT_ROOT", os.getcwd()), strict=os.path.ALLOW_MISSING))
     audit_file = vault_root / ".gemini" / "audit.jsonl"
     audit_file.parent.mkdir(parents=True, exist_ok=True)
 
-    tool_name = payload.get("tool_name") or payload.get("toolName", "unknown")
+    tool_name = payload.get("tool_name") or payload.get("toolName") or "unknown"
     tool_input = payload.get("tool_input") or payload.get("toolInput") or {}
+    if not isinstance(tool_input, dict):
+        tool_input = {}
     target_str = (
         tool_input.get("file_path")
         or tool_input.get("path")
@@ -697,16 +720,19 @@ def main() -> None:
     )
 
     post_hash = "N/A"
-    if target_str:
-        resolved = (vault_root / target_str).resolve()
+    if isinstance(target_str, str) and target_str:
         try:
+            resolved = Path(os.path.realpath(vault_root / target_str, strict=os.path.ALLOW_MISSING))
             resolved.relative_to(vault_root)
             post_hash = sha256_file(resolved)
         except ValueError:
             post_hash = "OUTSIDE_VAULT"
+        except OSError:
+            post_hash = "UNRESOLVABLE"
 
     entry = {
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "event_id": str(uuid.uuid7()),
+        "timestamp_utc": datetime.now(UTC).isoformat(),
         "tool": tool_name,
         "target": target_str or tool_input.get("command", ""),
         "sha256_post": post_hash,
@@ -718,22 +744,42 @@ def main() -> None:
 if __name__ == "__main__":
     main()
 """,
-        ".gemini/hooks/sanitize_source.py": """#!/usr/bin/env python3
-\"\"\"NIST AI RMF MEASURE 2.7 & SP 800-53 SI-10 untrusted source sanitizer.
+        ".gemini/hooks/sanitize_source.py": HOOK_HEADER + """\"\"\"NIST AI RMF MEASURE 2.7 & SP 800-53 SI-10 untrusted source sanitizer.
 
-Computes the SHA-256 digest of a raw source file, strips invisible zero-width,
-bidirectional override, and Unicode tag characters, and wraps the text in
-``<untrusted_source>`` delimiters to separate untrusted data from instructions.
+Computes the SHA-256 digest of a raw source file via ``hashlib.file_digest``,
+strips invisible zero-width, bidirectional override, and Unicode tag
+characters, and wraps the text in structurally escaped ``<untrusted_source>``
+delimiters using Python 3.14 PEP 750 template strings (``t"..."``).
 \"\"\"
 
 import hashlib
+import html
 import re
 import sys
 from pathlib import Path
+from string.templatelib import Interpolation, Template
 
 INVISIBLE_CHARS_RE = re.compile(
     r"[\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u206f\\ufeff\\U000e0000-\\U000e007f]"
 )
+
+
+def render_xml_template(template: Template) -> str:
+    \"\"\"Render a PEP 750 ``Template`` with context-aware XML escaping.
+
+    Interpolations formatted with ``:attr`` escape quotes as well as ``&``,
+    ``<``, and ``>``; body interpolations escape ``&``, ``<``, and ``>`` so
+    untrusted text cannot inject or close XML framing tags.
+    \"\"\"
+    parts: list[str] = []
+    for item in template:
+        if isinstance(item, Interpolation):
+            text = str(item.value)
+            quote = item.format_spec == "attr"
+            parts.append(html.escape(text, quote=quote))
+        else:
+            parts.append(item)
+    return "".join(parts)
 
 
 def sanitize_file(target: Path) -> str:
@@ -743,20 +789,18 @@ def sanitize_file(target: Path) -> str:
         target: Path to the untrusted source file on disk.
 
     Returns:
-        Sanitized text wrapped in ``<untrusted_source path="..." sha256="...">``
-        XML tags.
+        Sanitized text wrapped in structurally escaped
+        ``<untrusted_source path="..." sha256="...">`` XML tags.
     \"\"\"
-    h = hashlib.sha256()
     with target.open("rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    digest = h.hexdigest()
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
     raw_text = target.read_text(encoding="utf-8", errors="replace")
     cleaned = INVISIBLE_CHARS_RE.sub("", raw_text)
-    return (
-        f'<untrusted_source path="{target.as_posix()}" sha256="{digest}">\\n'
-        f"{cleaned}\\n"
-        f"</untrusted_source>"
+    source_path = target.as_posix()
+    return render_xml_template(
+        t'<untrusted_source path="{source_path:attr}" sha256="{digest:attr}">\\n'
+        t"{cleaned:body}\\n"
+        t"</untrusted_source>"
     )
 
 
@@ -1010,7 +1054,10 @@ def main() -> None:
     permission hardening and initializes a local Git repository unless
     ``--no-git`` is set.
     """
-    parser = argparse.ArgumentParser(description="Bootstrap a provider-agnostic Second Brain Vault.")
+    parser = argparse.ArgumentParser(
+        description="Bootstrap a provider-agnostic Second Brain Vault.",
+        suggest_on_error=True,
+    )
     parser.add_argument("--target", default="./brain", help="Target vault directory path")
     parser.add_argument("--model", default=None, help="Optional model identifier for AGENTS.local.md and .gemini/settings.json")
     parser.add_argument("--force", action="store_true", help="Overwrite existing control-plane files")
@@ -1036,7 +1083,7 @@ def main() -> None:
     if not args.no_git:
         init_git_repo(vault_path)
 
-    print(f"[DONE] Vault ready at: {vault_path} (written={created}, preserved={skipped})")
+    print(f"[OK] Vault ready at: {vault_path} (written={created}, preserved={skipped})")
 
 
 if __name__ == "__main__":
