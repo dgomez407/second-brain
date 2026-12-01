@@ -12,7 +12,7 @@
 #   NIST SP 800-53 Rev. 5 local security guardrails.
 #
 #   Supports macOS (Bash 3.2+), Linux, WSL, and Windows Git Bash / MSYS2.
-#   Automatically discovers Python 3.10+ (or Astral `uv`) while preventing
+#   Automatically discovers Python 3.14+ (or Astral `uv`) while preventing
 #   MSYS2 POSIX-to-Windows path-conversion failures when invoking native Python.
 #
 # Commands:
@@ -22,7 +22,7 @@
 #   hooks       Install Git pre-commit guardrails via scripts/install_git_hooks.py.
 #   mcp         Wire local SQLite FTS5 BM25 MCP server via
 #               scripts/enable_local_search_mcp.py.
-#   verify      Run the 15-check red-team verification suite via
+#   verify      Run the 18-check red-team verification suite via
 #               scripts/verify_guardrails.py.
 #   help        Print CLI usage reference and exit 0.
 #
@@ -72,7 +72,7 @@ readonly ROOT_DIR
 
 readonly SCRIPTS_DIR="${ROOT_DIR}/scripts"
 readonly MIN_PY_MAJOR=3
-readonly MIN_PY_MINOR=10
+readonly MIN_PY_MINOR=14
 readonly BASELINE_COMMIT_MSG="chore: bootstrap second-brain vault with universal AGENTS.md and NIST SP 800-53 guardrails"
 
 # ------------------------------------------------------------------------------
@@ -445,7 +445,7 @@ require_script() {
 # Globals:
 #   MIN_PY_MAJOR, MIN_PY_MINOR
 # Arguments:
-#   $1 - Dispatch mode: "bin", "py314", "py3", "uv", or "uv_noconfig"
+#   $1 - Dispatch mode: "bin", "py314", "py3", "uv", "uv314", "uv_noconfig", or "uv_noconfig314"
 #   $2 - Executable name to probe via `command -v`
 # Returns:
 #   0 if the candidate exists and meets the minimum Python version, 1 otherwise
@@ -466,8 +466,14 @@ check_python_cmd() {
     uv)
       (unset MSYS_NO_PATHCONV; uv run --no-project python -c "${py_check}") >/dev/null 2>&1
       ;;
+    uv314)
+      (unset MSYS_NO_PATHCONV; uv run --no-project --python 3.14 python -c "${py_check}") >/dev/null 2>&1
+      ;;
     uv_noconfig)
       (unset MSYS_NO_PATHCONV; uv run --no-project --no-config python -c "${py_check}") >/dev/null 2>&1
+      ;;
+    uv_noconfig314)
+      (unset MSYS_NO_PATHCONV; uv run --no-project --no-config --python 3.14 python -c "${py_check}") >/dev/null 2>&1
       ;;
     bin)
       (unset MSYS_NO_PATHCONV; "${bin}" -c "${py_check}") >/dev/null 2>&1
@@ -478,7 +484,7 @@ check_python_cmd() {
   esac
 }
 
-# Discover the highest-priority Python 3.10+ interpreter available on PATH.
+# Discover the highest-priority Python 3.14+ interpreter available on PATH.
 # Evaluates direct Python binaries, Windows `py` launcher, and `uv` in order
 # rather than failing on the first outdated binary.
 # Globals:
@@ -488,7 +494,7 @@ check_python_cmd() {
 detect_python() {
   local cand
 
-  for cand in python3.14 python3.13 python3.12 python3.11 python3.10 python3 python; do
+  for cand in python3.14 python3 python; do
     if check_python_cmd "bin" "${cand}"; then
       PYTHON_MODE="bin"
       PYTHON_BIN="${cand}"
@@ -518,10 +524,24 @@ detect_python() {
     return 0
   fi
 
+  if check_python_cmd "uv314" "uv"; then
+    PYTHON_MODE="uv314"
+    PYTHON_BIN="uv"
+    PYTHON_DESC="uv run --no-project --python 3.14 python"
+    return 0
+  fi
+
   if check_python_cmd "uv_noconfig" "uv"; then
     PYTHON_MODE="uv_noconfig"
     PYTHON_BIN="uv"
     PYTHON_DESC="uv run --no-project --no-config python"
+    return 0
+  fi
+
+  if check_python_cmd "uv_noconfig314" "uv"; then
+    PYTHON_MODE="uv_noconfig314"
+    PYTHON_BIN="uv"
+    PYTHON_DESC="uv run --no-project --no-config --python 3.14 python"
     return 0
   fi
 
@@ -531,24 +551,30 @@ detect_python() {
 # Execute Python with the discovered runtime in an MSYS2 path-translation-safe
 # subshell (unsetting MSYS_NO_PATHCONV so POSIX paths convert cleanly on Windows).
 # Globals:
-#   PYTHON_MODE, PYTHON_BIN
+#   PYTHON_MODE, PYTHON_BIN, NO_COLOR_FLAG
 # Arguments:
 #   $@ - Arguments forwarded directly to the Python interpreter
 run_python() {
   (
     unset MSYS_NO_PATHCONV
+    if [[ "${NO_COLOR_FLAG}" -eq 1 ]]; then
+      export NO_COLOR=1
+      unset FORCE_COLOR
+    fi
     case "${PYTHON_MODE}" in
-      py314)       py -3.14 "$@" ;;
-      py3)         py -3 "$@" ;;
-      uv)          uv run --no-project python "$@" ;;
-      uv_noconfig) uv run --no-project --no-config python "$@" ;;
-      bin)         "${PYTHON_BIN}" "$@" ;;
-      *)           exit 1 ;;
+      py314)          py -3.14 "$@" ;;
+      py3)            py -3 "$@" ;;
+      uv)             uv run --no-project python "$@" ;;
+      uv314)          uv run --no-project --python 3.14 python "$@" ;;
+      uv_noconfig)    uv run --no-project --no-config python "$@" ;;
+      uv_noconfig314) uv run --no-project --no-config --python 3.14 python "$@" ;;
+      bin)            "${PYTHON_BIN}" "$@" ;;
+      *)              exit 1 ;;
     esac
   )
 }
 
-# Align generated hook and MCP JSON configs when `python` 3.10+ is absent on PATH.
+# Align generated hook and MCP JSON configs when `python` 3.14+ is absent on PATH.
 # Updates hook shell commands and MCP command/args arrays to invoke the
 # discovered runtime (`python3*`, `py -3*`, or `uv run --no-project python`).
 # Globals:
@@ -560,12 +586,14 @@ align_runtime_python() {
 
   local py_argv=()
   case "${PYTHON_MODE}" in
-    bin)         py_argv=("${PYTHON_BIN}") ;;
-    py314)       py_argv=("py" "-3.14") ;;
-    py3)         py_argv=("py" "-3") ;;
-    uv)          py_argv=("uv" "run" "--no-project" "python") ;;
-    uv_noconfig) py_argv=("uv" "run" "--no-project" "--no-config" "python") ;;
-    *)           return 0 ;;
+    bin)            py_argv=("${PYTHON_BIN}") ;;
+    py314)          py_argv=("py" "-3.14") ;;
+    py3)            py_argv=("py" "-3") ;;
+    uv)             py_argv=("uv" "run" "--no-project" "python") ;;
+    uv314)          py_argv=("uv" "run" "--no-project" "--python" "3.14" "python") ;;
+    uv_noconfig)    py_argv=("uv" "run" "--no-project" "--no-config" "python") ;;
+    uv_noconfig314) py_argv=("uv" "run" "--no-project" "--no-config" "--python" "3.14" "python") ;;
+    *)              return 0 ;;
   esac
 
   run_python -c '
@@ -583,7 +611,7 @@ for rel in (".gemini/settings.json", ".claude/settings.json", ".mcp.json", ".vsc
         continue
     try:
         data = json.loads(cfg.read_text(encoding="utf-8"))
-    except (ValueError, RecursionError):
+    except ValueError, RecursionError:
         continue
     changed = False
 
@@ -665,7 +693,7 @@ run_mcp() {
   run_python "${SCRIPTS_DIR}/enable_local_search_mcp.py" --target "${TARGET}"
 }
 
-# Stage 4: Execute the automated 15-check red-team security hook suite.
+# Stage 4: Execute the automated 18-check red-team security hook suite.
 # Globals:
 #   SCRIPTS_DIR, TARGET
 run_verify() {

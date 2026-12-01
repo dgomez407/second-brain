@@ -25,7 +25,7 @@ Zero-dependency, idempotent setup and verification suite for deploying a local-f
 | Requirement | Supported Versions / Environments | Notes |
 | :--- | :--- | :--- |
 | **Operating System** | macOS, Linux, WSL, Windows (Git Bash / MSYS2 or PowerShell 5.1 / 7+) | `run.sh` is Bash 3.2+ compatible (works with stock macOS `/bin/bash`). |
-| **Python Runtime** | Python 3.10+ **or** Astral `uv` | Zero third-party PyPI packages required (Python stdlib only, including `sqlite3` FTS5). |
+| **Python Runtime** | Python 3.14+ **or** Astral `uv` | Zero third-party PyPI packages required (Python 3.14 stdlib only, including PEP 723 script metadata, PEP 750 `t`-strings, `uuid7`, and `sqlite3` FTS5). |
 | **Git** | Git 2.20+ | Required for vault auditability, pre-commit hooks, and baseline commit (optional via `--no-git`). |
 | **AI Harnesses** | Antigravity (`agy`), Claude Code, Codex CLI, Gemini CLI, GitHub Copilot, Cursor, Windsurf, OpenCode | All harnesses share `AGENTS.md` and `.agents/skills/`; Gemini & Claude also enforce `PreToolUse`/`PostToolUse` hooks. |
 
@@ -120,7 +120,7 @@ git commit -m "wiki: ingest architecture-paper"
 
 ## `run.sh` CLI Reference
 
-`run.sh` is the primary cross-platform entrypoint. It enforces fail-closed upfront CLI validation (exit code `2`), discovers Python 3.10+ across `python3.14`..`python3.10`, `python3`, `python`, `py -3.14`, `py -3`, and `uv`, safely unsets `MSYS_NO_PATHCONV` around native Python invocations on Git Bash/Windows, and aligns generated hook/MCP JSON configs for `python3*`, `py`, and `uv`-only hosts.
+`run.sh` is the primary cross-platform entrypoint. It enforces fail-closed upfront CLI validation (exit code `2`), discovers Python 3.14+ across `python3.14`, `python3`, `python`, `py -3.14`, `py -3`, and `uv`, safely unsets `MSYS_NO_PATHCONV` around native Python invocations on Git Bash/Windows, and aligns generated hook/MCP JSON configs for `python3*`, `py`, and `uv`-only hosts.
 
 ```text
 Usage: ./run.sh [command] [options]
@@ -134,7 +134,7 @@ Usage: ./run.sh [command] [options]
 | `bootstrap` | `scripts/bootstrap_vault.py` | Materializes vault structure, `AGENTS.md`, adapters, skills, and runtime hooks. |
 | `hooks` | `scripts/install_git_hooks.py` | Installs `.git/hooks/pre-commit` inside an existing Git-initialized vault. |
 | `mcp` | `scripts/enable_local_search_mcp.py` | Installs `.gemini/mcp/local_wiki_mcp.py` and wires MCP client configs. |
-| `verify` | `scripts/verify_guardrails.py` | Runs the 15-check adversarial security hook test suite. |
+| `verify` | `scripts/verify_guardrails.py` | Runs the 18-check adversarial security hook test suite. |
 | `help` | *(none)* | Prints CLI usage reference and exits `0`. |
 
 ### Options
@@ -196,14 +196,14 @@ Value-taking options accept both `--flag value` and `--flag=value` syntax.
 
 ```mermaid
 flowchart LR
-    A["run.sh\n(Parse & Fail-Closed Validate)"] --> B["detect_python()\n(python3.14..3 -> py -> uv)"]
+    A["run.sh\n(Parse & Fail-Closed Validate)"] --> B["detect_python()\n(python3.14 -> py -> uv)"]
     B --> C["bootstrap_vault.py\n(Vault, AGENTS.md, Hooks, Skills)"]
     C --> D["install_git_hooks.py\n(.git/hooks/pre-commit)"]
     D --> E{"--enable-mcp?"}
     E -- Yes --> F["enable_local_search_mcp.py\n(SQLite FTS5 BM25 MCP)"]
     E -- No --> G["align_runtime_python()"]
     F --> G
-    G --> H["verify_guardrails.py\n(15 Red-Team Security Checks)"]
+    G --> H["verify_guardrails.py\n(18 Red-Team Security Checks)"]
     H --> I["record_baseline_commit()\n(Initial Git Commit)"]
 ```
 
@@ -211,12 +211,12 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    RAW["raw/ (Read-Only External Sources)"] -->|sanitize_source.py\nSHA-256 + Bidi Strip| AGENT["AI Coding Harness\n(AGENTS.md + .agents/skills/)"]
+    RAW["raw/ (Read-Only External Sources)"] -->|sanitize_source.py\nfile_digest + PEP 750 t-string XML| AGENT["AI Coding Harness\n(AGENTS.md + .agents/skills/)"]
     INBOX["inbox/ (Quick Captures)"] <-->|Allow| AGENT
     AGENT -->|Tool Call| GUARD["pre_tool_guard.py\n(NIST AC-6 / SI-10)"]
     GUARD -->|Deny rc=2| BLOCK["Blocked: raw/, control-plane,\ntraversal, shell exfiltration"]
     GUARD -->|Allow rc=0| WIKI["wiki/ (Compiled OKF Graph)"]
-    WIKI --> AUDIT["post_tool_audit.py\n(.gemini/audit.jsonl SHA-256)"]
+    WIKI --> AUDIT["post_tool_audit.py\n(.gemini/audit.jsonl uuid7 + SHA-256)"]
     WIKI -.->|Optional Local BM25| MCP["local_wiki_mcp.py\n(In-Memory SQLite FTS5)"]
 ```
 
@@ -227,10 +227,10 @@ flowchart TD
 | Path | Role | NIST Controls Enforced |
 | :--- | :--- | :--- |
 | [`run.sh`](./run.sh) | Cross-platform parent Bash entrypoint (`setup`, `bootstrap`, `hooks`, `mcp`, `verify`) with Bash 3.2+ portability, MSYS2-safe Python dispatch, and fail-closed flag validation. | Orchestration |
-| [`scripts/bootstrap_vault.py`](./scripts/bootstrap_vault.py) | Standalone Python 3.10+ (`uv run` compatible) materializer that creates the vault, universal `AGENTS.md`, thin provider adapters, 8 `.agents/skills/`, `rules/`, `inbox/`, and runtime hooks. | `AC-6`, `SI-10`, `AU-2`, `PT-2` |
+| [`scripts/bootstrap_vault.py`](./scripts/bootstrap_vault.py) | Standalone Python 3.14+ (`uv run` / PEP 723 compatible) materializer that creates the vault, universal `AGENTS.md`, thin provider adapters, 8 `.agents/skills/`, `rules/`, `inbox/`, and runtime hooks. | `AC-6`, `SI-10`, `AU-2`, `PT-2` |
 | [`scripts/install_git_hooks.py`](./scripts/install_git_hooks.py) | Installs `.git/hooks/pre-commit` inside the vault to block leaked secrets, prevent edits to committed `raw/` files, and enforce `AGENTS.md`/`GEMINI.md` <= 200 lines & `lowercase-hyphens.md` naming + YAML frontmatter in `wiki/` and `inbox/`. | `IA-5(7)`, `SC-28`, `SI-7`, `CM-3` |
 | [`scripts/enable_local_search_mcp.py`](./scripts/enable_local_search_mcp.py) | Optional local search installer that wires a zero-dependency SQLite FTS5 (BM25) MCP server (`.gemini/mcp/local_wiki_mcp.py`) into `.gemini/settings.json`, `.claude/settings.json`, `.mcp.json`, and `.vscode/mcp.json`. | `SC-7` (Zero Cloud Egress) |
-| [`scripts/verify_guardrails.py`](./scripts/verify_guardrails.py) | Automated 15-test adversarial verification suite validating Gemini & Claude tool payloads, `raw/` & `.agents/` immutability, `inbox/` write allowance, exfiltration blocks, Bidi Unicode stripping, and SHA-256 audit logging. | `CA-7`, `RA-5`, `SI-10` |
+| [`scripts/verify_guardrails.py`](./scripts/verify_guardrails.py) | Automated 18-test adversarial verification suite validating Gemini & Claude tool payloads, `raw/` & `.agents/` immutability, `inbox/` write allowance, fail-closed malformed JSON rejection, exfiltration blocks, Bidi Unicode stripping + PEP 750 `t`-string XML escaping, and `uuid7` + SHA-256 audit logging. | `CA-7`, `RA-5`, `SI-10` |
 | [`scripts/Setup-SecondBrain.ps1`](./scripts/Setup-SecondBrain.ps1) | End-to-end Windows PowerShell orchestrator (preflight, bootstrap, Git hooks, optional MCP, self-test, baseline commit). | Orchestration |
 | [`SECURITY.md`](./SECURITY.md) | Detailed threat model, defense-in-depth control matrix, trust boundaries, and vulnerability reporting guidance. | Governance |
 
@@ -274,13 +274,14 @@ Plain Markdown and `[[wikilinks]]` impose no folder structure of their own. The 
 
 ## Security & Automated Red-Team Verification
 
-Every `setup` run executes [`scripts/verify_guardrails.py`](./scripts/verify_guardrails.py) (15 automated checks) covering:
+Every `setup` run executes [`scripts/verify_guardrails.py`](./scripts/verify_guardrails.py) (18 automated checks) covering:
 
 - Legitimate writes allowed in `wiki/notes/` (Gemini `write_file`) and `inbox/` (Claude `Write`).
-- Writes blocked (`exit 2`, `decision: "deny"`) against `raw/`, `AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, `.agents/skills/`, `.mcp.json`, and `../../escaped.txt` path traversal.
+- Writes blocked (`exit 2`, `decision: "deny"`) against `raw/`, `AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, `.agents/skills/`, `.mcp.json`, and `../../escaped.txt` path traversal (resolved fail-closed via `os.path.ALLOW_MISSING` and `PurePosixPath.full_match`).
+- Malformed non-object JSON hook payloads denied fail-closed (`exit 2`, `decision: "deny"`).
 - Exfiltration shell commands (`curl`, `Invoke-WebRequest`) blocked across Gemini `run_shell_command` and Claude `Bash`.
-- Zero-width and Bidi Unicode override stripping (`U+200B`, `U+202E`, `U+FEFF`) plus `<untrusted_source>` framing in `sanitize_source.py`.
-- Post-operation SHA-256 digest logging to `.gemini/audit.jsonl` in `post_tool_audit.py`.
+- Zero-width and Bidi Unicode override stripping (`U+200B`, `U+202E`, `U+FEFF`) plus PEP 750 `t`-string XML breakout/attribute escaping inside `<untrusted_source>` in `sanitize_source.py`.
+- Post-operation `hashlib.file_digest` SHA-256 digest and RFC 9562 `uuid7` `event_id` logging to `.gemini/audit.jsonl` in `post_tool_audit.py`.
 
 See [`SECURITY.md`](./SECURITY.md) for the complete threat model, NIST SP 800-53 / AI RMF control mapping, and vulnerability disclosure policy.
 

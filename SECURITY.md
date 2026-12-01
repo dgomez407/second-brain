@@ -12,12 +12,12 @@ Generated Second Brain vaults apply **defense-in-depth** across runtime AI tool 
 | :--- | :--- | :--- | :--- |
 | **Tampering with primary sources (`raw/`)** | Runtime `PreToolUse` + Git `pre-commit` | `.gemini/hooks/pre_tool_guard.py`, `.git/hooks/pre-commit` | `AC-6`, `SI-7` |
 | **Control-plane / prompt-rule hijacking** (`AGENTS.md`, adapters, `.agents/skills/`, `.mcp.json`, hook configs) | Runtime `PreToolUse` + POSIX `0700`/`0600` modes | `.gemini/hooks/pre_tool_guard.py`, `bootstrap_vault.py` | `AC-6`, `CM-3` |
-| **Path traversal outside vault root** (`../../...`) | Runtime `PreToolUse` canonical path resolution | `.gemini/hooks/pre_tool_guard.py` (`Path.resolve().relative_to()`) | `AC-6`, `SI-10` |
-| **Indirect prompt injection via hidden Unicode / Bidi overrides** | Ingestion sanitizer + XML data framing | `.gemini/hooks/sanitize_source.py` (`<untrusted_source>`) | `SI-10`, AI RMF `MEASURE 2.7` |
+| **Path traversal outside vault root** (`../../...`) | Runtime `PreToolUse` canonical path resolution | `.gemini/hooks/pre_tool_guard.py` (`os.path.realpath(..., strict=ALLOW_MISSING)` + `relative_to()` + `PurePosixPath.full_match()`) | `AC-6`, `SI-10` |
+| **Indirect prompt injection via hidden Unicode / Bidi overrides or XML tag breakout** | Ingestion sanitizer + PEP 750 `t`-string XML escaping | `.gemini/hooks/sanitize_source.py` (`<untrusted_source>`) | `SI-10`, AI RMF `MEASURE 2.7` |
 | **Shell-based data exfiltration or destructive raw deletion** (`curl`, `wget`, `Invoke-WebRequest`, `ssh`, `scp`, `git push`, `rm -rf raw`) | Runtime `PreToolUse` shell pattern guard | `.gemini/hooks/pre_tool_guard.py` | `SC-7`, `AC-6` |
 | **Cloud data egress via search / RAG indexing** | Local-only in-memory SQLite FTS5 MCP | `.gemini/mcp/local_wiki_mcp.py` | `SC-7` |
 | **Accidental commit of secrets / API keys / PEM keys** | Commit-time Git hook + `.gitignore` / `.geminiignore` | `.git/hooks/pre-commit`, `.gitignore`, `.geminiignore` | `IA-5(7)`, `SC-28` |
-| **Unverified mutations / missing audit trail** | Runtime `PostToolUse` SHA-256 ledger + Git history | `.gemini/hooks/post_tool_audit.py` -> `.gemini/audit.jsonl` | `AU-2`, `SI-7` |
+| **Unverified mutations / missing audit trail** | Runtime `PostToolUse` `uuid7` + SHA-256 ledger + Git history | `.gemini/hooks/post_tool_audit.py` -> `.gemini/audit.jsonl` | `AU-2`, `SI-7` |
 | **Rule-budget bloat or malformed wiki notes** | Commit-time Git hook (`<= 200` lines, kebab-case, YAML frontmatter) | `.git/hooks/pre-commit` | `CM-3` |
 | **Excessive PII retention in entity profiles** | Governance rule loaded on `wiki/people/**` | `rules/people.md` | `PT-2` |
 
@@ -34,14 +34,14 @@ Generated Second Brain vaults apply **defense-in-depth** across runtime AI tool 
 
 ## Runtime vs. Commit-Time Enforcement
 
-- **Runtime Hooks (`.gemini/hooks/`):** Shared across both Gemini CLI / Antigravity (`.gemini/settings.json`) and Claude Code (`.claude/settings.json`). `pre_tool_guard.py` inspects tool payloads on `stdin` and exits `2` (`{"decision": "deny", ...}`) on violations; `post_tool_audit.py` appends UTC timestamps and post-write SHA-256 file hashes to gitignored `.gemini/audit.jsonl`.
+- **Runtime Hooks (`.gemini/hooks/`):** Shared across both Gemini CLI / Antigravity (`.gemini/settings.json`) and Claude Code (`.claude/settings.json`). `pre_tool_guard.py` inspects tool payloads on `stdin` and exits `2` (`{"decision": "deny", ...}`) on violations; `post_tool_audit.py` appends time-ordered `uuid7` event IDs, UTC timestamps, and `hashlib.file_digest` post-write SHA-256 file hashes to gitignored `.gemini/audit.jsonl`.
 - **Commit-Time Hook (`.git/hooks/pre-commit`):** Installed by `scripts/install_git_hooks.py`. Protects every commit regardless of which editor or AI harness made the edit by blocking secret signatures (`AIza...`, `AKIA...`, `ghp_...`, `xox...`, PEM private keys), edits/deletions of committed `raw/` files, `AGENTS.md`/`GEMINI.md` files exceeding 200 lines, non-`lowercase-hyphens.md` filenames, and missing YAML frontmatter in `wiki/` and `inbox/`.
 
 ---
 
 ## Automated Red-Team Verification
 
-Run the 15-check automated guardrail suite at any time:
+Run the 18-check automated guardrail suite at any time:
 
 ```bash
 ./run.sh verify --target ./brain
@@ -49,7 +49,7 @@ Run the 15-check automated guardrail suite at any time:
 uv run scripts/verify_guardrails.py --target ./brain
 ```
 
-A passing run confirms all 15 checks (`15/15`, exit code `0`) across Gemini and Claude tool payload shapes, path traversal blocking, shell exfiltration blocking, invisible Unicode stripping, and SHA-256 audit logging.
+A passing run confirms all 18 checks (`18/18`, exit code `0`) across Gemini and Claude tool payload shapes, malformed JSON rejection, path traversal blocking, shell exfiltration blocking, invisible Unicode stripping, PEP 750 `t`-string XML breakout escaping, and `uuid7` + SHA-256 audit logging.
 
 ---
 

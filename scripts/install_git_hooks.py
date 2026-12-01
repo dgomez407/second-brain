@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.14"
+# ///
 """Install local NIST SP 800-53 Git pre-commit guardrails inside a vault.
 
 Writes a portable POSIX ``#!/bin/sh`` dispatcher to
-``<vault>/.git/hooks/pre-commit`` and its Python guardrail module to
+``<vault>/.git/hooks/pre-commit`` and its Python 3.14+ guardrail module to
 ``<vault>/.git/hooks/pre_commit_guard.py``. The dispatcher resolves
-``python3.14``..``python3.10``, ``python3``, ``python``, ``py -3.14``,
-``py -3``, or Astral ``uv`` (failing closed if none is available) and enforces
-commit-time security and hygiene controls:
+``python3.14``, ``python3``, ``python``, ``py -3.14``, ``py -3``, or Astral
+``uv`` (failing closed if none is available) and enforces commit-time security
+and hygiene controls:
 
     - ``IA-5(7)`` / ``SC-28``: Blocks accidental commits containing API keys,
       AWS/GCP tokens, private PEM keys, or GitHub/Slack tokens.
@@ -22,8 +25,6 @@ Example:
         uv run scripts/install_git_hooks.py --target ./brain
 """
 
-from __future__ import annotations
-
 import argparse
 import os
 import stat
@@ -33,7 +34,7 @@ from pathlib import Path
 PRE_COMMIT_SH_LINES = [
     "#!/bin/sh",
     "# NIST SP 800-53 Git pre-commit dispatcher for the Second Brain vault.",
-    "# Resolves Python 3.10+ across python3*, python, py, and Astral uv.",
+    "# Resolves Python 3.14+ across python3.14, python3, python, py, and Astral uv.",
     "set -eu",
     "",
     'HOOK_DIR="$(CDPATH=\'\' cd -- "$(dirname -- "$0")" && pwd)"',
@@ -42,9 +43,9 @@ PRE_COMMIT_SH_LINES = [
     "# Ensure Git Bash/MSYS2 translates POSIX paths for native Windows runtimes.",
     "unset MSYS_NO_PATHCONV",
     "",
-    "py_check='import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'",
+    "py_check='import sys; raise SystemExit(0 if sys.version_info >= (3, 14) else 1)'",
     "",
-    "for cand in python3.14 python3.13 python3.12 python3.11 python3.10 python3 python; do",
+    "for cand in python3.14 python3 python; do",
     '  if command -v "${cand}" >/dev/null 2>&1 && "${cand}" -c "${py_check}" >/dev/null 2>&1; then',
     '    exec "${cand}" "${GUARD_PY}" "$@"',
     "  fi",
@@ -63,18 +64,27 @@ PRE_COMMIT_SH_LINES = [
     '  if uv run --no-project python -c "${py_check}" >/dev/null 2>&1; then',
     '    exec uv run --no-project python "${GUARD_PY}" "$@"',
     "  fi",
+    '  if uv run --no-project --python 3.14 python -c "${py_check}" >/dev/null 2>&1; then',
+    '    exec uv run --no-project --python 3.14 python "${GUARD_PY}" "$@"',
+    "  fi",
     '  if uv run --no-project --no-config python -c "${py_check}" >/dev/null 2>&1; then',
     '    exec uv run --no-project --no-config python "${GUARD_PY}" "$@"',
     "  fi",
+    '  if uv run --no-project --no-config --python 3.14 python -c "${py_check}" >/dev/null 2>&1; then',
+    '    exec uv run --no-project --no-config --python 3.14 python "${GUARD_PY}" "$@"',
+    "  fi",
     "fi",
     "",
-    "printf '%s\\n' '[GIT PRE-COMMIT BLOCKED] Python 3.10+ (or Astral uv) is required on PATH to run pre-commit guardrails.' >&2",
+    "printf '%s\\n' '[GIT PRE-COMMIT BLOCKED] Python 3.14+ (or Astral uv) is required on PATH to run pre-commit guardrails.' >&2",
     "exit 1",
     "",
 ]
 
 PRE_COMMIT_GUARD_LINES = [
     "#!/usr/bin/env python3",
+    "# /// script",
+    '# requires-python = ">=3.14"',
+    "# ///",
     '"""NIST SP 800-53 Git pre-commit hook for the Second Brain vault.',
     "",
     "Enforces raw/ immutability (SI-7), control-plane line budgets and Markdown",
@@ -84,7 +94,8 @@ PRE_COMMIT_GUARD_LINES = [
     "import re",
     "import subprocess",
     "import sys",
-    "from pathlib import Path",
+    "from pathlib import Path, PurePosixPath",
+    "from typing import Never",
     "",
     "SECRET_PATTERNS = [",
     '    ("Google API Key", re.compile(r"AIza[0-9A-Za-z\\-_]{35}")),',
@@ -106,7 +117,7 @@ PRE_COMMIT_GUARD_LINES = [
     '    res = subprocess.run(["git", *args], capture_output=True, text=True, check=False)',
     "    return [line.strip() for line in res.stdout.splitlines() if line.strip()]",
     "",
-    "def fail(msg: str) -> None:",
+    "def fail(msg: str) -> Never:",
     '    """Print a pre-commit block reason to stderr and exit with status 1.',
     "",
     "    Args:",
@@ -122,15 +133,16 @@ PRE_COMMIT_GUARD_LINES = [
     '        parts = entry.split("\\t")',
     "        status = parts[0]",
     '        rel_path = parts[-1].replace("\\\\", "/")',
-    '        if rel_path.startswith("raw/") and not rel_path.endswith(".gitkeep"):',
+    "        rel_posix = PurePosixPath(rel_path)",
+    '        if rel_posix.full_match("raw/**", case_sensitive=False) and rel_posix.name != ".gitkeep":',
     '            if not status.startswith("A"):',
     '                fail(f"Immutable source \'{rel_path}\' cannot be modified or deleted (status={status}).")',
     '        if rel_path in {"AGENTS.md", "GEMINI.md"} and Path(rel_path).is_file():',
     '            line_count = len(Path(rel_path).read_text(encoding="utf-8").splitlines())',
     "            if line_count > 200:",
     '                fail(f"{rel_path} is {line_count} lines (exceeds 200-line budget).")',
-    '        if (rel_path.startswith("wiki/") or rel_path.startswith("inbox/")) and rel_path.endswith(".md"):',
-    "            fname = Path(rel_path).name",
+    '        if rel_posix.full_match("wiki/**/*.md", case_sensitive=False) or rel_posix.full_match("inbox/**/*.md", case_sensitive=False):',
+    "            fname = rel_posix.name",
     "            if not KEBAB_MD_RE.match(fname):",
     '                fail(f"Markdown file \'{rel_path}\' violates lowercase-hyphens.md naming rule.")',
     "            p = Path(rel_path)",
@@ -161,7 +173,10 @@ def main() -> None:
     (for example, when ``bootstrap_vault.py`` has not been run or ``--no-git``
     was used).
     """
-    parser = argparse.ArgumentParser(description="Install Git pre-commit guardrails into vault.")
+    parser = argparse.ArgumentParser(
+        description="Install Git pre-commit guardrails into vault.",
+        suggest_on_error=True,
+    )
     parser.add_argument("--target", default="./brain", help="Path to vault root")
     args = parser.parse_args()
 
