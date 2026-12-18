@@ -1,0 +1,11 @@
+---
+description: "Second Brain universal control-plane adapter pointing to AGENTS.md"
+alwaysApply: true
+---
+
+# Cursor Control-Plane Adapter (`.cursor/rules/second-brain.mdc`)
+
+> **Single Source of Truth:** All Second Brain rules, directory planes, invariants, and skills are defined in [`AGENTS.md`](../../AGENTS.md). Follow `AGENTS.md` verbatim.
+
+- Load `AGENTS.md`, `now.md`, `memory.md`, and `wiki/index.md` at session start.
+- Optional machine-local overrides (gitignored) live in `AGENTS.local.md` if present.

@@ -1,70 +1,153 @@
-# Security Model & Reporting (`SECURITY.md`)
+# Security model and reporting
 
-## Security Philosophy & Standards Alignment
+## Before opening a vault
 
-Generated Second Brain vaults apply **defense-in-depth** across runtime AI tool hooks, commit-time Git hooks, filesystem permissions, and local-only search indexing, aligned with **NIST SP 800-53 Rev. 5** and the **NIST AI Risk Management Framework (AI RMF 1.0)**.
+Treat an existing vault as a workspace containing executable code. Review its hooks, client settings, search server and Git configuration before enabling workspace trust. Run the installer from a trusted checkout. Back up user content and review a `plan` before upgrading.
 
----
+A vault may hold private notes, source material, personal preferences, command history and authentication material accidentally included in a document. The main risks are accidental publication, untrusted instructions in sources, unintended edits and running unreviewed workspace code.
 
-## Threat Model & Control Matrix
+## Boundaries and evidence
 
-| Threat / Failure Mode | Enforcement Layer | Implementation | NIST Control(s) |
-| :--- | :--- | :--- | :--- |
-| **Tampering with primary sources (`raw/`)** | Runtime `PreToolUse` + Git `pre-commit` | `.gemini/hooks/pre_tool_guard.py`, `.git/hooks/pre-commit` | `AC-6`, `SI-7` |
-| **Control-plane / prompt-rule hijacking** (`AGENTS.md`, adapters, `.agents/skills/`, `.mcp.json`, hook configs) | Runtime `PreToolUse` + POSIX `0700`/`0600` modes | `.gemini/hooks/pre_tool_guard.py`, `bootstrap_vault.py` | `AC-6`, `CM-3` |
-| **Path traversal outside vault root** (`../../...`) | Runtime `PreToolUse` canonical path resolution | `.gemini/hooks/pre_tool_guard.py` (`os.path.realpath(..., strict=ALLOW_MISSING)` + `relative_to()` + `PurePosixPath.full_match()`) | `AC-6`, `SI-10` |
-| **Indirect prompt injection via hidden Unicode / Bidi overrides or XML tag breakout** | Ingestion sanitizer + PEP 750 `t`-string XML escaping | `.gemini/hooks/sanitize_source.py` (`<untrusted_source>`) | `SI-10`, AI RMF `MEASURE 2.7` |
-| **Shell-based data exfiltration or destructive raw deletion** (`curl`, `wget`, `Invoke-WebRequest`, `ssh`, `scp`, `git push`, `rm -rf raw`) | Runtime `PreToolUse` shell pattern guard | `.gemini/hooks/pre_tool_guard.py` | `SC-7`, `AC-6` |
-| **Cloud data egress via search / RAG indexing** | Local-only in-memory SQLite FTS5 MCP | `.gemini/mcp/local_wiki_mcp.py` | `SC-7` |
-| **Accidental commit of secrets / API keys / PEM keys** | Commit-time Git hook + `.gitignore` / `.geminiignore` | `.git/hooks/pre-commit`, `.gitignore`, `.geminiignore` | `IA-5(7)`, `SC-28` |
-| **Unverified mutations / missing audit trail** | Runtime `PostToolUse` `uuid7` + SHA-256 ledger + Git history | `.gemini/hooks/post_tool_audit.py` -> `.gemini/audit.jsonl` | `AU-2`, `SI-7` |
-| **Rule-budget bloat or malformed wiki notes** | Commit-time Git hook (`<= 200` lines, kebab-case, YAML frontmatter) | `.git/hooks/pre-commit` | `CM-3` |
-| **Excessive PII retention in entity profiles** | Governance rule loaded on `wiki/people/**` | `rules/people.md` | `PT-2` |
+The control references below describe design intent and test coverage. They do not establish NIST compliance.
 
----
+| Concern | Implementation | Evidence and limit |
+| --- | --- | --- |
+| Write boundaries (AC-6, SI-10) | [Pre-tool guard](templates/vault/.gemini/hooks/pre_tool_guard.py) checks recognized write operations against protected paths and screens selected shell commands. | [Verification](scripts/verify_guardrails.py) exercises allowed and denied requests. Enforcement depends on the client invoking and honoring the hook. |
+| Source handling (SI-10) | [Sanitizer](templates/vault/.gemini/hooks/sanitize_source.py) hashes a snapshot, removes selected invisible characters and escapes XML text and attributes. | Read source claims as untrusted data even after sanitization. |
+| Audit events (AU-2, SI-7) | [Post-tool hook](templates/vault/.gemini/hooks/post_tool_audit.py) records a UUIDv7, timestamp, tool, target and digest where available. | Verification checks a fresh event for both ID and digest. Logging is best-effort and the local log can be changed. |
+| Commit review (CM-3, SI-7) | [Pre-commit guard](templates/pre_commit_guard.py) checks staged content for selected secret patterns, changes to committed raw sources and metadata issues. | Review the diff and repository visibility before sharing. |
+| Upgrade integrity (CM-3) | [Lifecycle](scripts/lifecycle.py) compares file hashes and ownership. [Filesystem operations](scripts/filesystem.py) journal file replacements. | Hashes support change detection. They cannot authenticate an untrusted vault. |
 
-## Trust Boundaries & Mutability Planes
+## Client and network scope
 
-1. **Untrusted Read-Only Plane (`raw/`):** Human-supplied external artifacts. Agents may read `raw/` (ideally through `sanitize_source.py`), must treat its contents strictly as untrusted data, and are blocked from writing, renaming, or deleting files in `raw/`.
-2. **Immutable Control Plane (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `.mcp.json`, `.agents/`, `.gemini/`, `.claude/`, `.github/`, `.cursor/`, `.windsurf/`, `.vscode/`, `rules/`, `skills/`):** Protected from agent writes by `pre_tool_guard.py` so prompt injection inside a source document cannot rewrite instructions, skills, or security hooks.
-3. **Agent-Writable Working Planes (`wiki/`, `inbox/`):** Explicit allow-listed targets for knowledge graph compilation (`wiki/**`) and quick captures (`inbox/**`).
-4. **Human-Approval Plane (`memory.md`, `now.md`):** Configured as `ask`-gated in `.gemini/settings.json` and `.claude/settings.json` so persistent preferences and active priorities require explicit user confirmation.
+Gemini and Claude settings register hooks. Other editors may only load instructions. Confirm client behavior before relying on restrictions. The command checks cover selected patterns. Use operating system permissions, sandboxing and network policy for stronger isolation.
 
----
+The optional [search server](templates/local_wiki_mcp.py) uses an in-memory SQLite index and stdio. A connected assistant can send retrieved text to its provider. Review client permissions and provider retention settings. The installer can use uv to obtain Python. An optional Vertex endpoint in local preferences does not configure credentials.
 
-## Runtime vs. Commit-Time Enforcement
+The server advertises read-only tools. Some clients can call these without a separate prompt.
+Review client labels and existing grants before connecting. Connection previews include local
+paths. Keep them private. They check the server at preview time only. Check the installed code
+again after updates. Anyone able to run the server can set its project and client labels.
 
-- **Runtime Hooks (`.gemini/hooks/`):** Shared across both Gemini CLI / Antigravity (`.gemini/settings.json`) and Claude Code (`.claude/settings.json`). `pre_tool_guard.py` inspects tool payloads on `stdin` and exits `2` (`{"decision": "deny", ...}`) on violations; `post_tool_audit.py` appends time-ordered `uuid7` event IDs, UTC timestamps, and `hashlib.file_digest` post-write SHA-256 file hashes to gitignored `.gemini/audit.jsonl`.
-- **Commit-Time Hook (`.git/hooks/pre-commit`):** Installed by `scripts/install_git_hooks.py`. Protects every commit regardless of which editor or AI harness made the edit by blocking secret signatures (`AIza...`, `AKIA...`, `ghp_...`, `xox...`, PEM private keys), edits/deletions of committed `raw/` files, `AGENTS.md`/`GEMINI.md` files exceeding 200 lines, non-`lowercase-hyphens.md` filenames, and missing YAML frontmatter in `wiki/` and `inbox/`.
+Transcript review filters recognized non-user turns, withdrawn statements and private passages
+before optional classification. Speaker labels and English opt-out phrases are heuristics.
+They cannot authenticate the speaker or prevent the calling client from seeing input text.
+Select excerpts before passing them to a client. Review IDs bind the entire supplied excerpt,
+including excluded lines, through a digest.
 
----
+The CLI and MCP server use no inference service by default. When enabled, local reasoning sends
+selected text, including unmatched transcript lines or claim quotations, to the loopback service.
+For local outcome searches, “similar to” and “related to” can send the search
+phrase itself to the configured reasoner. Keep private details out of the phrase.
+This lookup sends no stored records or earlier observations. Plain “about”
+queries and explicit alternatives separated by “or” use no inference.
+Reasoning uses Ollama at `127.0.0.1:11434` by default when a model is selected. Choosing
+`llama.cpp` explicitly uses `127.0.0.1:11435`. A model list check precedes each llama.cpp
+request. An alias match helps catch configuration mistakes but cannot authenticate a process.
+Use a dedicated, trusted offline server. Neither path follows redirects or retries elsewhere.
+Embeddings can send page contents and queries to Ollama separately. Verify the service, model, logging and
+outbound network settings before enabling either adapter. Loopback alone cannot prevent forwarding.
+The MCP server can preview changes and sees only scoped records. Use the trusted local writer for
+approved changes and original-source checks. Generated checkpoints resolve links after visibility
+checks. Older generated summaries without links remain in local history for review and are excluded
+from active handoffs and MCP memory. Review these copies and any manually written notes separately.
+Saving a checkpoint locally also records source fingerprints in `rules/assistant.json`.
+The comparison follows active decisions through linked records and current project
+notes. The local wiki reader scans the wiki to resolve links, then the comparison
+tracks up to 32 eligible linked notes and 16 distinct `raw/` files of at most 8 MiB
+each. Archived, private and other-project notes cannot contribute linked sources.
+The private index stores hashes of paths and contents or a missing marker. Hashes can reveal
+matches to known files. Forgetting a checkpoint removes its index. Forgetting a
+citing record removes its entries. Backups keep earlier copies. Connected readers
+receive neither the index nor the results of the local comparison.
+Local warnings about lost links use the saved fingerprints and current decision
+text. They omit the former path. Removing a citation, moving a note or changing
+its visibility can all make a source unreachable.
 
-## Automated Red-Team Verification
+Extra passage ratings store a hash that binds the checkpoint, note revision and line.
+The rating stores no copy of the passage or its path. Approval rechecks the current
+suggestion for each reader. Historical counts remain visible to authorized readers
+of the rating and checkpoint even if the note later changes. Forgetting the
+checkpoint removes its feedback. Changing note contents can make a previously
+hidden passage eligible again.
+Private outcome history lives in `rules/assistant.json` alongside the current records.
+Anyone with filesystem access to that register may read the earlier versions.
+Correction previews bind the register snapshot and approval date. A correction removes
+existing reader grants and can withdraw dependent procedures. Connected clients cannot
+retrieve the private history through the assistant tools. Keep the correction itself
+local because a calling client can still see any text you submit.
+These rules also apply to past experiences recorded outside planned trials.
+When a reported pass conflicts with its numerical target, generated advice
+depending on it is withheld from current handoffs. Rechecking approvals during
+a later write can withdraw the procedure and clear grants. Previously delivered
+advice can remain in client conversations.
+Forgetting a record cannot erase independent copies, Git history or backups.
 
-Run the 18-check automated guardrail suite at any time:
+Local proposals and handoffs can read cited regular files under `raw/` to compute version digests.
+A citation preview can match a complete filename without its extension across the local vault.
+It also reads wiki notes to resolve titles and aliases. Only current, normal-sensitivity notes
+in the selected project contribute their declared `raw/` sources. Links in prose do not
+select originals. Title and alias resolution runs locally. Connected clients cannot
+use it to enumerate source paths.
+For ambiguous names it lists up to five matching paths locally before reading any original.
+For a unique name the preview reads the selected source and, when switching, the previous original.
+The broader evidence audit can still scan the full source registry.
 
-```bash
-./run.sh verify --target ./brain
-# or directly via uv:
-uv run scripts/verify_guardrails.py --target ./brain
-```
+Rating a previously unrated decision clears its reader grants and keeps the earlier
+observation in the local register. Sharing the rated decision does not share that history.
+Forgetting the decision removes both observations from the live register. Earlier copies
+in backups, client transcripts or Git history can remain.
 
-A passing run confirms all 18 checks (`18/18`, exit code `0`) across Gemini and Claude tool payload shapes, malformed JSON rejection, path traversal blocking, shell exfiltration blocking, invisible Unicode stripping, PEP 750 `t`-string XML breakout escaping, and `uuid7` + SHA-256 audit logging.
+Handoffs check up to 16 relevant paths and consult the local ingestion ledger. Originals over 8 MiB,
+inbox references and unsupported paths require separate review. The register can retain SHA-256
+digests keyed by item ID. Forgetting the item removes its digest from the live register.
+The installed MCP server reports unchecked references without opening the originals or returning
+these stored digests. Source changes do not automatically update claims or decisions.
 
----
+Generated procedures depend on access to the supporting examples, failed exceptions and successful
+trial. Revoking an example can revoke the corresponding procedure grant. Forgetting supporting
+experience removes copied text from the generated procedure in the live register. It does not
+remove independent notes, exported handoffs or backups.
 
-## Known Limitations & Operational Guidance
+Reminder feedback and voluntary progress reports store the date, rating, project, record ID, approved client grants, optional time estimate and any
+explicit topic cue in the local register. Cues can contain private information. Scope them as carefully
+as the original note. Revoking access to a record removes the corresponding feedback grants.
 
-- **Harness Hook Support:** Runtime `PreToolUse` / `PostToolUse` enforcement relies on the active AI harness invoking configured hooks (natively wired for Gemini CLI / Antigravity and Claude Code). When using harnesses that do not execute `.gemini/settings.json` or `.claude/settings.json` hooks, rely on sandboxed execution, `.git/hooks/pre-commit`, and human `git diff` review.
-- **Shell Pattern Matching Is Defense-in-Depth:** Regex-based blocking of exfiltration commands in `pre_tool_guard.py` complements—but does not replace—OS-level sandboxing (`tools.sandbox: true`), `ask`-gating shell execution, and network egress controls.
-- **PII Governance:** `PT-2` minimization in `rules/people.md` is policy-enforced by the agent and verified via human `git diff` review rather than automated NLP redaction.
+## Attached projects
 
----
+Only a trusted local owner should run registry, integration and sharing actions.
+A workspace may contain misleading instructions. Never let files, chat excerpts
+or tool results approve changes. Inspect selected quotations and generalized
+text for secrets and missing conditions. Filters cannot guarantee removal.
+The local helper can see more than the read-only client bridge. Keep private
+paths, reports and registry contents out of remote chats and shared repositories.
+A bridge checks the launch folder and active grant. An assistant with direct
+filesystem access can still read files allowed by the operating system.
+Use separate OS accounts or vaults when that distinction matters.
 
-## Reporting a Vulnerability
+Keep the private settings directory and its generated-entry receipts accessible
+only to your account. Disable unused client connections. Remove managed settings before
+forgetting a binding. Back up client settings independently. Pending receipts contain
+hashes of the two settings versions and generated fragments. Review recovery
+before editing the same file again. If the current settings differ from both
+versions, compare your backup locally. The installer checks ownership and
+permissions on private storage. Windows checks allow the owner, owner rights,
+local administrators and SYSTEM. Additional grants require private storage
+elsewhere or independent review of permissions. No permissions are relaxed.
+An associations backup contains machine paths. Restore only trusted copies,
+review path mappings and reauthorize each connection individually.
 
-Please report security issues privately to the repository maintainer rather than opening a public issue containing exploit details. Include:
+## Local data and recovery
 
-1. A concise description of the vulnerability and affected script or hook.
-2. Minimal reproduction steps (e.g., JSON hook payload or staged file fixture).
-3. Potential impact and any suggested remediation.
+- Treat `.gemini/audit.jsonl` as sensitive. It can contain paths and complete shell commands. Verification appends a synthetic event for `wiki/index.md`. Doctor leaves the log unchanged.
+- Keep secrets out of notes, commands and prompts. Git ignore rules do not remove tracked data or protect backups. Review `git status` and staged content before committing.
+- Protect the system temporary directory. Rollback journals can contain earlier file contents. See [interrupted installations](README.md#interrupted-installations) before removing recovery data.
+- Follow `rules/people.md` for personal information. Content minimization requires human review.
+
+## Content snapshots
+
+Treat backup ZIPs as sensitive plaintext. They include uncommitted data and all regular files in the selected content directories, including any misplaced secrets. Store them outside the vault with restricted access. SHA-256 checks catch changes relative to the included manifest. Restore only snapshots from trusted sources. Review restored content before connecting an agent.
+
+## Reporting a vulnerability
+
+Contact the maintainer privately with the installer revision, platform, affected command and a minimal reproduction using synthetic data. Omit vault contents, raw audit logs, credentials and private paths. Rotate any exposed credentials.

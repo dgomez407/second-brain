@@ -1,0 +1,13 @@
+---
+name: capture
+description: Save fleeting thoughts, meeting notes, or pasted snippets into an agent-writable inbox/YYYY-MM-DD-slug.md staging note without touching immutable raw/. Use when the user asks to capture a quick note or snippet.
+---
+
+# Skill: Safe Quick Capture (`capture`)
+
+When available, use `./run.sh capture --stdin --target <vault>` from the installer checkout for text. It creates the inbox page and ledger entry together. Skip manual creation and logging when this succeeds.
+
+1. **Preserve `raw/` Immutability:** NEVER write to `raw/` (read-only external dropzone). Stage all quick captures inside `inbox/`.
+2. **Create Staging Note:** Write `inbox/YYYY-MM-DD-<lowercase-hyphens>.md` with valid YAML frontmatter (`title`, `type: capture`, `created`, `updated`, `tags`) and the captured content preserved verbatim as data.
+3. **Log Capture:** Append `- YYYY-MM-DD HH:MM UTC | CAPTURE | [[inbox/YYYY-MM-DD-<slug>.md]]` to `wiki/log.md`.
+4. **Optional Compilation:** Ask the user whether to leave the capture in `inbox/` for `weekly-review`, compile durable claims into atomic `wiki/notes/` pages (citing `[[inbox/YYYY-MM-DD-<slug>.md]]` per `rules/writing.md`), or manually move external primary artifacts into `raw/` before running `ingest`.

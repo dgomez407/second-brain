@@ -1,0 +1,2 @@
+*.sh text eol=lf
+scripts/python-candidates.txt text eol=lf

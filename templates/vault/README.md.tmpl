@@ -1,0 +1,54 @@
+# Second Brain Vault (`brain/`)
+
+A local-first, provider-agnostic **Open Knowledge Format (OKF)** Markdown knowledge graph designed for any Markdown editor and any LLM coding agent, protected by NIST SP 800-53 local guardrails.
+
+**Start here** — [Your first session](USER_GUIDE.md) · [One-page cheat sheet](CHEAT_SHEET.md)
+
+Open this folder in your assistant and say “Help me set up my first project.”
+Review the project and who can see your checkpoint before approving it.
+
+## Filing Guidance
+
+Organize compiled knowledge into three mutually exclusive `wiki/` folders and link new pages from [`wiki/index.md`](./wiki/index.md):
+
+- **`wiki/notes/`:** Single-topic evergreen concepts, references, and syntheses (`lowercase-hyphens.md`) with `[[raw/...]]` or `[[inbox/...]]` provenance citations.
+- **`wiki/projects/`:** Active, time-bound initiatives linked from [`now.md`](./now.md).
+- **`wiki/people/`:** Recurring people and organizations governed by [`rules/people.md`](./rules/people.md).
+
+Guard hooks and local search operate across `wiki/**` as a whole, so you can remove unused folders or add custom folders by updating [`AGENTS.md`](./AGENTS.md) and [`wiki/index.md`](./wiki/index.md).
+
+## Directory Map
+
+| Path | Purpose | Mutability |
+| :--- | :--- | :--- |
+| `raw/` | Immutable external source dropzone (PDFs, articles, transcripts, captures). | **Read-only** (enforced by hooks) |
+| `inbox/` | Quick-capture staging folder (`inbox/YYYY-MM-DD-slug.md`) for `/capture` so `raw/` stays immutable. | Agent-maintained |
+| `wiki/index.md` | Master semantic catalog (read first on query/ingest). | Agent-maintained |
+| `wiki/log.md` | Append-only chronological ledger of `INIT`, `INGEST`, `CAPTURE`, `DECIDE`, `LINT`, `CONTRADICT`, and governance ops. | Agent-maintained |
+| `wiki/decisions.md` | Lightweight Architectural & Operational Decision Records (ADRs) recording *why* structural or research choices were made. | Agent-maintained |
+| `wiki/notes/` | Atomic evergreen concepts and syntheses. | Agent-maintained |
+| `wiki/people/` | Recurring entity profiles governed by `rules/people.md` (PII-minimized). | Agent-maintained |
+| `wiki/projects/` | Active initiatives tied to `now.md`. | Agent-maintained |
+| `now.md` | Active working focus (`@now.md`). | User-approved edits |
+| `memory.md` | Persistent user preferences and corrections. | **Explicit user confirmation only** |
+| `rules/` & `.agents/skills/` | Lazy-loaded governance rules (`writing.md`, `people.md`) and native workspace skills. | Human-maintained |
+
+## Provider-Agnostic Control Plane
+
+All agent rules live in one canonical file—[`AGENTS.md`](./AGENTS.md)—so any LLM provider behaves consistently without rule drift:
+
+- **Universal:** [`AGENTS.md`](./AGENTS.md) and [`.agents/skills/`](./.agents/skills/) (natively discovered by Antigravity `agy`, Codex, Gemini CLI, Copilot, Cursor, OpenCode, etc.)
+- **Thin provider adapters:** [`GEMINI.md`](./GEMINI.md), [`CLAUDE.md`](./CLAUDE.md), [`.github/copilot-instructions.md`](./.github/copilot-instructions.md), [`.cursor/rules/second-brain.mdc`](./.cursor/rules/second-brain.mdc), and [`.windsurf/rules/second-brain.md`](./.windsurf/rules/second-brain.md)
+- **Local search MCP (optional, zero cloud egress):** Enabled via `enable_local_search_mcp.py`, wiring `.gemini/mcp/local_wiki_mcp.py` across Gemini (`.gemini/settings.json`), Claude/CLI (`.mcp.json`), and VS Code/Copilot (`.vscode/mcp.json`)
+- **NIST SP 800-53 local guardrails:** [`.gemini/hooks/pre_tool_guard.py`](./.gemini/hooks/pre_tool_guard.py) (`AC-6`/`SI-10`), [`.gemini/hooks/post_tool_audit.py`](./.gemini/hooks/post_tool_audit.py) (`AU-2`/`SI-7`), and [`.gemini/hooks/sanitize_source.py`](./.gemini/hooks/sanitize_source.py) (`SI-10`)
+
+## Core Workflows (`.agents/skills/`)
+
+- **`ingest`** ([`.agents/skills/ingest/SKILL.md`](./.agents/skills/ingest/SKILL.md)): Hash/sanitize a new `raw/` artifact, compile atomic cited notes in `wiki/`, update `wiki/index.md`, and log `INGEST` in `wiki/log.md`.
+- **`capture`** ([`.agents/skills/capture/SKILL.md`](./.agents/skills/capture/SKILL.md)): Stage fleeting notes or snippets into `inbox/YYYY-MM-DD-slug.md` without weakening `raw/` read-only protection.
+- **`ask`** ([`.agents/skills/ask/SKILL.md`](./.agents/skills/ask/SKILL.md)): Answer questions across `wiki/` with `[[wiki/...]]` and `[[raw/...]]` citations, with opt-in compounding write-back to `wiki/notes/`.
+- **`decide`** ([`.agents/skills/decide/SKILL.md`](./.agents/skills/decide/SKILL.md)): Append a numbered ADR (`ADR-XXX`) to `wiki/decisions.md` linked to backing evidence and log `DECIDE` in `wiki/log.md`.
+- **`lint`** ([`.agents/skills/lint/SKILL.md`](./.agents/skills/lint/SKILL.md)): Audit `AGENTS.md`, adapters, skills, `memory.md`, YAML frontmatter, provenance, broken wikilinks, and orphan notes.
+- **`contradict`** ([`.agents/skills/contradict/SKILL.md`](./.agents/skills/contradict/SKILL.md)): Red-team a note, project, or claim against the rest of `wiki/` to surface conflicting dates, metrics, or assumptions (`> [!warning] Conflicting Evidence`).
+- **`weekly-review`** ([`.agents/skills/weekly-review/SKILL.md`](./.agents/skills/weekly-review/SKILL.md)): Synthesize the last 7 days of `wiki/log.md` and `inbox/`, triage open contradictions, and propose updates to `wiki/decisions.md` and `now.md`.
+- **`brief`** ([`.agents/skills/brief/SKILL.md`](./.agents/skills/brief/SKILL.md)): Compile a clean, self-contained executive memo, literature review, or SOP from linked `wiki/` nodes without mutating the graph.
