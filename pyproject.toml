@@ -1,0 +1,21 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "second-brain"
+dynamic = ["version"]
+description = "Local Markdown knowledge vault CLI, workspace-aware MCP server, and agent lifecycle hooks."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.14"
+dependencies = []
+
+[project.scripts]
+sb = "second_brain.cli:main"
+
+[tool.hatch.version]
+path = "src/second_brain/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/second_brain"]
