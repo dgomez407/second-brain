@@ -386,6 +386,25 @@ TOOL_SPECS: tuple[_ToolSpec, ...] = (
 _TOOL_BY_NAME: Mapping[str, _ToolSpec] = MappingProxyType({spec.name: spec for spec in TOOL_SPECS})
 
 
+def _jsonrpc_result(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+
+def _jsonrpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
+def _tool_call_envelope(req_id: Any, payload: dict[str, Any], *, is_error: bool) -> dict[str, Any]:
+    return _jsonrpc_result(
+        req_id,
+        {
+            "content": [{"type": "text", "text": json.dumps(payload, indent=2, ensure_ascii=False)}],
+            "structuredContent": payload,
+            "isError": is_error,
+        },
+    )
+
+
 class MCPServer:
     """Protocol-pure MCP JSON-RPC 2.0 adapter backed by `workspace.py`."""
 
@@ -453,11 +472,11 @@ class MCPServer:
     def handle_message(self, msg: Any) -> dict[str, Any] | None:
         """Process one decoded JSON-RPC message and return a response dict (or None)."""
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
-            return {
-                "jsonrpc": "2.0",
-                "id": msg.get("id") if isinstance(msg, dict) else None,
-                "error": {"code": -32600, "message": "Invalid JSON-RPC 2.0 request."},
-            }
+            return _jsonrpc_error(
+                msg.get("id") if isinstance(msg, dict) else None,
+                -32600,
+                "Invalid JSON-RPC 2.0 request.",
+            )
 
         if "method" not in msg and "id" in msg:
             resp_id = msg.get("id")
@@ -481,11 +500,7 @@ class MCPServer:
         params: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
 
         if not isinstance(method, str):
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32600, "message": "Missing JSON-RPC method."},
-            }
+            return _jsonrpc_error(req_id, -32600, "Missing JSON-RPC method.")
 
         if not has_id:
             if (
@@ -506,75 +521,35 @@ class MCPServer:
                 caps = params.get("capabilities")
                 if isinstance(caps, dict) and "roots" in caps:
                     self._client_supports_roots = True
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
+                return _jsonrpc_result(
+                    req_id,
+                    {
                         "protocolVersion": negotiated,
                         "capabilities": {"tools": {"listChanged": False}},
                         "serverInfo": {"name": "second-brain", "version": __version__},
                     },
-                }
+                )
 
             case "ping":
-                return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+                return _jsonrpc_result(req_id, {})
 
             case "tools/list":
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {"tools": self.available_tools()},
-                }
+                return _jsonrpc_result(req_id, {"tools": self.available_tools()})
 
             case "tools/call":
                 tool_name = params.get("name")
                 raw_tool_args = params.get("arguments")
                 tool_args = {} if raw_tool_args is None else raw_tool_args
                 if not isinstance(tool_name, str) or not isinstance(tool_args, dict):
-                    return {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {"code": -32602, "message": "Invalid tools/call parameters."},
-                    }
+                    return _jsonrpc_error(req_id, -32602, "Invalid tools/call parameters.")
                 try:
                     output = self.call_tool(tool_name, tool_args)
-                    return {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "content": [
-                                {
-                                    "type": "text",
-                                    "text": json.dumps(output, indent=2, ensure_ascii=False),
-                                }
-                            ],
-                            "structuredContent": output,
-                            "isError": False,
-                        },
-                    }
+                    return _tool_call_envelope(req_id, output, is_error=False)
                 except (SecondBrainError, OSError) as exc:
-                    err_payload = {"error": str(exc)}
-                    return {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "content": [
-                                {
-                                    "type": "text",
-                                    "text": json.dumps(err_payload, indent=2, ensure_ascii=False),
-                                }
-                            ],
-                            "structuredContent": err_payload,
-                            "isError": True,
-                        },
-                    }
+                    return _tool_call_envelope(req_id, {"error": str(exc)}, is_error=True)
 
             case _:
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32601, "message": f"Method not found: {method}"},
-                }
+                return _jsonrpc_error(req_id, -32601, f"Method not found: {method}")
 
 
 def _read_exact_bytes(stream: BinaryIO, count: int) -> bytes:
@@ -625,6 +600,7 @@ def _read_framed_content_length(first_stripped: bytes, stream: BinaryIO) -> _Fra
             try:
                 content_length = int(val.strip())
             except ValueError:
+                # Non-fatal by contract: drain headers through blank line so next frame stays synced.
                 error_msg = "Invalid Content-Length header."
 
     _parse_header(first_stripped)

@@ -47,5 +47,5 @@ _Avoid_: Weekly review, synthesis report
 ### Integrations
 
 **Client Adapter**:
-A harness-specific configuration installer and health inspector that wires Second Brain MCP tools and lifecycle hooks into one AI coding client (`agy`, `claude`, `codex`, or `gemini`).
+A harness-specific configuration installer and health inspector that wires Second Brain MCP tools and lifecycle hooks into one AI coding client (`agy`, `claude`, `codex`, `gemini`, or `miniagent`).
 _Avoid_: Connector, provider, plugin wrapper

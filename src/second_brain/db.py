@@ -8,17 +8,23 @@ from pathlib import Path
 import sqlite3
 import time
 
+from second_brain.errors import SecondBrainError
 from second_brain.paths import assert_vault_dir_safe, resolve_contained
 from second_brain.security import SecurityValidationError, loads_json_safe
 
 __all__ = [
     "INDEX_SCHEMA_VERSION",
+    "VaultDatabaseError",
     "decode_json_str_tuple",
     "open_vault_db",
     "vault_db_path",
 ]
 
 INDEX_SCHEMA_VERSION = "3"
+
+
+class VaultDatabaseError(SecondBrainError):
+    """Raised when `<vault>/.second-brain/index.sqlite` cannot be opened, migrated, or queried."""
 
 
 def decode_json_str_tuple(raw: str) -> tuple[str, ...]:
@@ -237,7 +243,11 @@ def open_vault_db(
         with open_vault_db(vault_root, readonly=False):
             pass
 
-    conn = _connect_db(db_path, readonly=readonly)
+    try:
+        conn = _connect_db(db_path, readonly=readonly)
+    except sqlite3.Error as exc:
+        raise VaultDatabaseError(f"Vault database error ({db_path}): {exc}") from exc
+
     try:
         if readonly:
             if not _schema_is_current(conn):
@@ -250,9 +260,19 @@ def open_vault_db(
             _ensure_schema(conn)
             yield conn
             conn.commit()
+    except sqlite3.Error as exc:
+        if not readonly:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+        raise VaultDatabaseError(f"Vault database error ({db_path}): {exc}") from exc
     except BaseException:
         if not readonly:
-            conn.rollback()
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
         raise
     finally:
         conn.close()

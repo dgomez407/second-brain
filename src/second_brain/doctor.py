@@ -1,8 +1,8 @@
-"""Deep health-check module (`sb doctor`) with injectable registry and client home directory."""
+"""Deep health-check module (`sb doctor`) with hermetic `DoctorContext` and injectable checks."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import importlib
 import os
@@ -11,42 +11,40 @@ import pkgutil
 import shutil
 import sys
 import tomllib
+from types import ModuleType
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import second_brain
 from second_brain import __version__
-from second_brain.errors import SecondBrainError
+from second_brain.errors import SecondBrainError, UsageError
+from second_brain.packaging import REQUIRED_CORE_MODULES
 from second_brain.paths import (
     PathContainmentError,
     assert_vault_dir_safe,
     assert_vault_writable,
     resolve_contained_vault_file,
 )
-from second_brain.registry import Registry
+from second_brain.registry import Registry, RegistryState
 
 __all__ = [
+    "AGENTS_MD_MAX_BYTES",
     "DoctorCheck",
+    "DoctorContext",
     "DoctorReport",
     "DoctorTag",
+    "REINSTALL_HINT",
     "check_install_environment",
     "check_package_integrity",
     "check_uv_environment",
+    "format_import_error",
     "run_doctor",
 ]
 
 DoctorTag = Literal["PASS", "WARN", "SKIP", "NOTE", "FAIL"]
 
-_REQUIRED_CORE_MODULES: tuple[str, ...] = (
-    "second_brain.cli",
-    "second_brain.hooks",
-    "second_brain.mcp_server",
-    "second_brain.templates",
-    "second_brain.vault",
-    "second_brain.workspace",
-)
-
-_REINSTALL_HINT = "uv tool install --force --reinstall --no-cache ."
+AGENTS_MD_MAX_BYTES = 4096
+REINSTALL_HINT = "uv tool install --force --reinstall --no-cache ."
 
 _PLACEHOLDER_INDEX_MARKERS: tuple[str, ...] = (
     "packages.example.com",
@@ -55,6 +53,36 @@ _PLACEHOLDER_INDEX_MARKERS: tuple[str, ...] = (
     "your_",
     "<your",
 )
+
+
+def format_import_error(
+    exc: ImportError,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Format an actionable error message for a broken or shadowed `second-brain` installation."""
+    active_env = os.environ if env is None else env
+    pkg_file = getattr(second_brain, "__file__", None)
+    location = exc.path or (
+        str(Path(pkg_file).resolve().parent) if isinstance(pkg_file, str) and pkg_file else None
+    )
+    hints: list[str] = []
+    if location:
+        hints.append(f"loaded from {location}")
+    if active_env.get("PYTHONPATH", "").strip():
+        hints.append("PYTHONPATH is set")
+    if active_env.get("VIRTUAL_ENV", "").strip():
+        hints.append("VIRTUAL_ENV is active")
+    context = f" ({'; '.join(hints)})" if hints else ""
+    return (
+        f"Broken or stale second-brain installation: {exc}{context}. "
+        f"Reinstall via `{REINSTALL_HINT}` or run `sb doctor` for diagnostics."
+    )
+
+
+def _active_venv_path(env: Mapping[str, str]) -> Path | None:
+    venv_raw = env.get("VIRTUAL_ENV", "").strip()
+    return Path(venv_raw).resolve() if venv_raw else None
 
 
 def _find_binaries_on_path(command: str, path_env: str) -> list[Path]:
@@ -119,12 +147,14 @@ def _extract_uv_toml_indexes(data: Mapping[str, Any]) -> list[str]:
 def check_package_integrity(
     *,
     module_names: tuple[str, ...] | None = None,
+    importer: Callable[[str], ModuleType] | None = None,
 ) -> DoctorCheck:
     """Import every `second_brain.*` module and verify all load cleanly from one package root."""
     pkg_file = getattr(second_brain, "__file__", None)
     pkg_root = Path(pkg_file).resolve().parent if isinstance(pkg_file, str) and pkg_file else None
+    import_fn: Callable[[str], ModuleType] = importer if importer is not None else importlib.import_module
 
-    discovered: set[str] = set(_REQUIRED_CORE_MODULES)
+    discovered: set[str] = set(REQUIRED_CORE_MODULES)
     if module_names is not None:
         discovered = set(module_names)
     else:
@@ -137,7 +167,7 @@ def check_package_integrity(
 
     for mod_name in sorted(discovered):
         try:
-            mod = importlib.import_module(mod_name)
+            mod = import_fn(mod_name)
         except Exception as exc:
             failures.append(f"{mod_name} ({type(exc).__name__}: {exc})")
             continue
@@ -154,7 +184,7 @@ def check_package_integrity(
         return DoctorCheck(
             tag="FAIL",
             check="package",
-            detail=f"Broken module import(s): {sample}{extra}. Reinstall via `{_REINSTALL_HINT}`.",
+            detail=f"Broken module import(s): {sample}{extra}. Reinstall via `{REINSTALL_HINT}`.",
         )
 
     if split_roots:
@@ -164,7 +194,7 @@ def check_package_integrity(
             check="package",
             detail=(
                 f"Mixed second_brain install roots (expected {pkg_root}): {sample}. "
-                f"Clear PYTHONPATH or reinstall via `{_REINSTALL_HINT}`."
+                f"Clear PYTHONPATH or reinstall via `{REINSTALL_HINT}`."
             ),
         )
 
@@ -194,9 +224,7 @@ def check_install_environment(
         if sb_binaries is not None
         else _find_binaries_on_path("sb", active_env.get("PATH", ""))
     )
-
-    venv_raw = active_env.get("VIRTUAL_ENV", "").strip()
-    venv_path = Path(venv_raw).resolve() if venv_raw else None
+    venv_path = _active_venv_path(active_env)
 
     if len(binaries) > 1:
         others = ", ".join(str(p) for p in binaries[1:3])
@@ -305,8 +333,7 @@ def check_uv_environment(
         notes.append("UV_OFFLINE enabled (source install requires cached hatchling or a pre-built .whl)")
 
     # 3. Check venv-scoped uv (`pip install uv` inside a virtualenv)
-    venv_raw = active_env.get("VIRTUAL_ENV", "").strip()
-    venv_path = Path(venv_raw).resolve() if venv_raw else None
+    venv_path = _active_venv_path(active_env)
     if found_uv and venv_path is not None and found_uv[0].is_relative_to(venv_path):
         notes.append("venv-scoped uv (installed via pip in active venv)")
 
@@ -334,6 +361,19 @@ def check_uv_environment(
 
     extra = f" ({'; '.join(notes)})" if notes else ""
     return DoctorCheck(tag="PASS", check="uv", detail=f"uv resolved at {found_uv[0]}{extra}")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DoctorContext:
+    """Injectable environment & dependency parameters for hermetic `run_doctor` execution."""
+
+    registry: Registry | None = None
+    workspace: Path | None = None
+    client_home_dir: Path | None = None
+    env: Mapping[str, str] | None = None
+    project_dir: Path | None = None
+    user_config_dir: Path | None = None
+    importer: Callable[[str], ModuleType] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -365,122 +405,172 @@ class DoctorReport:
         }
 
 
+def _check_python_runtime() -> DoctorCheck:
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    if sys.version_info >= (3, 14):  # noqa: UP036
+        return DoctorCheck(tag="PASS", check="python", detail=f"{py_ver} ({sys.executable})")
+    return DoctorCheck(tag="FAIL", check="python", detail=f"Python 3.14+ required, found {py_ver}")
+
+
+def _check_vaults(state: RegistryState) -> list[DoctorCheck]:
+    if not state.vaults:
+        return [DoctorCheck(tag="SKIP", check="vaults", detail="No vaults registered yet.")]
+    try:
+        from second_brain.vault import is_v2_vault
+    except ImportError as exc:
+        return [DoctorCheck(tag="FAIL", check="vaults", detail=f"Unable to import second_brain.vault: {exc}")]
+
+    out: list[DoctorCheck] = []
+    for alias, rec in sorted(state.vaults.items()):
+        try:
+            safe_vault = assert_vault_dir_safe(rec.path)
+            if is_v2_vault(safe_vault):
+                agents_md = resolve_contained_vault_file(safe_vault, "AGENTS.md")
+                agents_size = agents_md.stat().st_size if agents_md.is_file() else 0
+                if agents_size > AGENTS_MD_MAX_BYTES:
+                    out.append(
+                        DoctorCheck(
+                            tag="WARN",
+                            check=f"vault:{alias}",
+                            detail=f"AGENTS.md exceeds 4 KB budget ({agents_size} bytes)",
+                        )
+                    )
+                else:
+                    out.append(DoctorCheck(tag="PASS", check=f"vault:{alias}", detail=f"v2 manifest OK ({safe_vault})"))
+            else:
+                out.append(
+                    DoctorCheck(
+                        tag="WARN",
+                        check=f"vault:{alias}",
+                        detail=f"Uninitialized vault (missing v2 manifest): {safe_vault}",
+                    )
+                )
+
+            try:
+                assert_vault_writable(safe_vault, "raw/doctor-probe.txt")
+                out.append(
+                    DoctorCheck(
+                        tag="FAIL",
+                        check=f"raw-guard:{alias}",
+                        detail="raw/ write guard unexpectedly allowed write!",
+                    )
+                )
+            except PathContainmentError:
+                out.append(
+                    DoctorCheck(
+                        tag="PASS",
+                        check=f"raw-guard:{alias}",
+                        detail="raw/ immutability guard active",
+                    )
+                )
+        except (SecondBrainError, OSError) as exc:
+            out.append(DoctorCheck(tag="FAIL", check=f"vault:{alias}", detail=str(exc)))
+    return out
+
+
+def _check_workspace(state: RegistryState, ws_path: Path) -> DoctorCheck:
+    try:
+        if not ws_path.exists():
+            return DoctorCheck(tag="FAIL", check="workspace", detail=f"Workspace path does not exist: {ws_path}")
+        ws_match, vault_match = state.match_workspace_or_vault(ws_path)
+        if ws_match is not None:
+            wt_note = " (git worktree)" if ws_match.is_worktree else ""
+            return DoctorCheck(
+                tag="PASS",
+                check="workspace",
+                detail=f"{ws_path.resolve()} -> vault '{ws_match.vault.alias}'{wt_note}",
+            )
+        if vault_match is not None:
+            return DoctorCheck(
+                tag="PASS",
+                check="workspace",
+                detail=f"{ws_path.resolve()} -> vault '{vault_match.alias}' (direct vault)",
+            )
+        return DoctorCheck(
+            tag="NOTE",
+            check="workspace",
+            detail=f"{ws_path.resolve()} is not attached to a vault.",
+        )
+    except (SecondBrainError, OSError) as exc:
+        return DoctorCheck(tag="FAIL", check="workspace", detail=str(exc))
+
+
+def _check_clients(client_home_dir: Path | None) -> list[DoctorCheck]:
+    try:
+        from second_brain.clients import inspect_all_clients
+    except ImportError as exc:
+        return [DoctorCheck(tag="FAIL", check="clients", detail=f"Unable to import second_brain.clients: {exc}")]
+
+    out: list[DoctorCheck] = []
+    for client_name, status in inspect_all_clients(home_dir=client_home_dir).items():
+        if status.installed:
+            out.append(DoctorCheck(tag="PASS", check=f"client:{client_name}", detail=f"Installed ({status.destination})"))
+        else:
+            out.append(
+                DoctorCheck(
+                    tag="NOTE",
+                    check=f"client:{client_name}",
+                    detail=f"Not installed; run `sb install --clients {client_name}` to configure.",
+                )
+            )
+    return out
+
+
 def run_doctor(
     *,
     registry: Registry | None = None,
     workspace: Path | None = None,
     client_home_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    project_dir: Path | None = None,
+    user_config_dir: Path | None = None,
+    importer: Callable[[str], ModuleType] | None = None,
+    context: DoctorContext | None = None,
 ) -> DoctorReport:
     """Execute read-only environment, package, ACL, vault, raw-guard, workspace, and client health checks."""
-    checks: list[DoctorCheck] = []
+    if context is not None and any(
+        val is not None
+        for val in (registry, workspace, client_home_dir, env, project_dir, user_config_dir, importer)
+    ):
+        raise UsageError("Pass either `context` or individual keyword arguments to run_doctor, not both.")
+    ctx = context or DoctorContext(
+        registry=registry,
+        workspace=workspace,
+        client_home_dir=client_home_dir,
+        env=env,
+        project_dir=project_dir,
+        user_config_dir=user_config_dir,
+        importer=importer,
+    )
+    checks: list[DoctorCheck] = [
+        _check_python_runtime(),
+        check_package_integrity(importer=ctx.importer),
+        check_install_environment(env=ctx.env),
+        check_uv_environment(
+            env=ctx.env,
+            project_dir=ctx.project_dir,
+            user_config_dir=ctx.user_config_dir,
+        ),
+    ]
 
-    def add(tag: DoctorTag, name: str, detail: str) -> None:
-        checks.append(DoctorCheck(tag=tag, check=name, detail=detail))
-
-    # 1. Python 3.14+ check
-    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-    if sys.version_info >= (3, 14):  # noqa: UP036
-        add("PASS", "python", f"{py_ver} ({sys.executable})")
-    else:
-        add("FAIL", "python", f"Python 3.14+ required, found {py_ver}")
-
-    # 2. Package self-integrity, install environment, and uv installer diagnostics
-    checks.append(check_package_integrity())
-    checks.append(check_install_environment())
-    checks.append(check_uv_environment())
-
-    # 3. Private registry ACL & state (`reg.load()` verifies home_dir and registry.json ACLs)
-    reg = registry or Registry()
-    state = None
+    reg = ctx.registry or Registry()
+    state: RegistryState | None = None
     try:
         state = reg.load()
-        add(
-            "PASS",
-            "registry",
-            f"{reg.registry_path} ({len(state.vaults)} vaults, {len(state.attachments)} attachments)",
+        checks.append(
+            DoctorCheck(
+                tag="PASS",
+                check="registry",
+                detail=f"{reg.registry_path} ({len(state.vaults)} vaults, {len(state.attachments)} attachments)",
+            )
         )
     except (SecondBrainError, OSError) as exc:
-        add("FAIL", "registry", str(exc))
+        checks.append(DoctorCheck(tag="FAIL", check="registry", detail=str(exc)))
 
-    # 4. Registered vaults, rule budget & raw/ containment self-test
     if state is not None:
-        if not state.vaults:
-            add("SKIP", "vaults", "No vaults registered yet.")
-        else:
-            try:
-                from second_brain.vault import is_v2_vault
-            except ImportError as exc:
-                add("FAIL", "vaults", f"Unable to import second_brain.vault: {exc}")
-                is_v2_vault = None  # type: ignore[assignment]
-            if is_v2_vault is not None:
-                for alias, rec in sorted(state.vaults.items()):
-                    try:
-                        safe_vault = assert_vault_dir_safe(rec.path)
-                        if is_v2_vault(safe_vault):
-                            agents_md = resolve_contained_vault_file(safe_vault, "AGENTS.md")
-                            if agents_md.is_file() and agents_md.stat().st_size > 4096:
-                                add(
-                                    "WARN",
-                                    f"vault:{alias}",
-                                    f"AGENTS.md exceeds 4 KB budget ({agents_md.stat().st_size} bytes)",
-                                )
-                            else:
-                                add("PASS", f"vault:{alias}", f"v2 manifest OK ({safe_vault})")
-                        else:
-                            add(
-                                "WARN",
-                                f"vault:{alias}",
-                                f"Uninitialized vault (missing v2 manifest): {safe_vault}",
-                            )
+        checks.extend(_check_vaults(state))
+        ws_path = ctx.workspace if ctx.workspace is not None else Path.cwd()
+        checks.append(_check_workspace(state, ws_path))
 
-                        try:
-                            assert_vault_writable(safe_vault, "raw/doctor-probe.txt")
-                            add("FAIL", f"raw-guard:{alias}", "raw/ write guard unexpectedly allowed write!")
-                        except PathContainmentError:
-                            add("PASS", f"raw-guard:{alias}", "raw/ immutability guard active")
-                    except (SecondBrainError, OSError) as exc:
-                        add("FAIL", f"vault:{alias}", str(exc))
-
-    # 5. Workspace resolution check (reuse loaded state snapshot; isolate path/OS faults)
-    ws_path = workspace if workspace is not None else Path.cwd()
-    if state is not None:
-        try:
-            if not ws_path.exists():
-                add("FAIL", "workspace", f"Workspace path does not exist: {ws_path}")
-            else:
-                ws_match, vault_match = state.match_workspace_or_vault(ws_path)
-                if ws_match is not None:
-                    wt_note = " (git worktree)" if ws_match.is_worktree else ""
-                    add(
-                        "PASS",
-                        "workspace",
-                        f"{ws_path.resolve()} -> vault '{ws_match.vault.alias}'{wt_note}",
-                    )
-                elif vault_match is not None:
-                    add(
-                        "PASS",
-                        "workspace",
-                        f"{ws_path.resolve()} -> vault '{vault_match.alias}' (direct vault)",
-                    )
-                else:
-                    add("NOTE", "workspace", f"{ws_path.resolve()} is not attached to a vault.")
-        except (SecondBrainError, OSError) as exc:
-            add("FAIL", "workspace", str(exc))
-
-    # 6. Native client adapters (hermetic via optional client_home_dir)
-    try:
-        from second_brain.clients import inspect_all_clients
-    except ImportError as exc:
-        add("FAIL", "clients", f"Unable to import second_brain.clients: {exc}")
-    else:
-        for client_name, status in inspect_all_clients(home_dir=client_home_dir).items():
-            if status.installed:
-                add("PASS", f"client:{client_name}", f"Installed ({status.destination})")
-            else:
-                add(
-                    "NOTE",
-                    f"client:{client_name}",
-                    f"Not installed; run `sb install --clients {client_name}` to configure.",
-                )
-
+    checks.extend(_check_clients(ctx.client_home_dir))
     return DoctorReport(checks=tuple(checks))

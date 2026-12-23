@@ -116,10 +116,6 @@ class Console:
         self.emit("ERROR", message)
 
     @property
-    def box_h(self) -> str:
-        return "-" if use_ascii_symbols(ascii_only=self.ascii_only) else "─"
-
-    @property
     def branch(self) -> str:
         return "|--" if use_ascii_symbols(ascii_only=self.ascii_only) else "├──"
 

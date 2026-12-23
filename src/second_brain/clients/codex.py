@@ -121,5 +121,5 @@ class CodexAdapter:
         except (UnicodeDecodeError, tomllib.TOMLDecodeError):
             return ClientStatus(client=self.name, installed=False, destination=dest)
         servers = data.get("mcp_servers")
-        has_mcp = isinstance(servers, dict) and _SERVER_NAME in servers
+        has_mcp = isinstance(servers, dict) and isinstance(servers.get(_SERVER_NAME), dict)
         return ClientStatus(client=self.name, installed=bool(has_mcp), destination=dest)

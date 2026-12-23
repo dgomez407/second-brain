@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from enum import StrEnum
@@ -24,7 +24,6 @@ from second_brain.paths import (
     assert_vault_dir_safe,
     find_git_root,
     normalize_user_path,
-    resolve_contained,
     resolve_contained_vault_file,
     slugify,
     validate_markdown_filename,
@@ -32,6 +31,7 @@ from second_brain.paths import (
 from second_brain.registry import AttachmentRecord, Registry, RegistryState, VaultRecord
 from second_brain.vault import (
     VaultInitResult,
+    VaultWriteResult,
     active_now_relpath,
     init_vault,
     is_v2_vault,
@@ -74,6 +74,7 @@ __all__ = [
     "op_resume",
     "op_search",
     "resolve_target",
+    "validate_search_args",
 ]
 
 class CaptureTarget(StrEnum):
@@ -555,6 +556,14 @@ def op_resume(target: ResolvedTarget, *, focus: str | None = None) -> ResumePayl
     return payload
 
 
+def validate_search_args(query: str, limit: int = 8) -> None:
+    """Validate search query and hit-limit bounds in one place (fail-closed UsageError)."""
+    if not query.strip():
+        raise UsageError("Search query must not be empty.")
+    if isinstance(limit, bool) or not (1 <= limit <= 50):
+        raise UsageError("Argument 'limit' must be an integer between 1 and 50.")
+
+
 def op_search(
     target: ResolvedTarget,
     *,
@@ -566,10 +575,7 @@ def op_search(
     embedder: Embedder | None = None,
 ) -> SearchResult:
     """Execute BM25 or opt-in local hybrid RRF search across the resolved vault."""
-    if not query.strip():
-        raise UsageError("Search query must not be empty.")
-    if isinstance(limit, bool) or not (1 <= limit <= 50):
-        raise UsageError("Argument 'limit' must be an integer between 1 and 50.")
+    validate_search_args(query, limit)
 
     if hybrid:
         cfg = load_vault_config(target.vault_root)
@@ -655,11 +661,10 @@ def op_read(
     if isinstance(max_bytes, bool) or max_bytes < 1:
         raise UsageError("Argument 'max_bytes' must be a positive integer.")
     try:
-        resolved = resolve_contained(
+        resolved = resolve_contained_vault_file(
             target.vault_root,
             path,
             allow_root=False,
-            reject_symlinks=True,
         )
     except PathContainmentError as exc:
         raise ToolError(str(exc)) from exc
@@ -722,6 +727,22 @@ def op_read(
     }
 
 
+def _commit_and_sync(
+    target: ResolvedTarget,
+    updates: Mapping[str, str],
+    *,
+    commit_message: str,
+) -> VaultWriteResult:
+    """Write validated vault files, auto-commit if enabled, and refresh the FTS5 index."""
+    write_res = write_vault_files(
+        target.vault_root,
+        updates,
+        commit_message=commit_message,
+    )
+    VaultIndex(target.vault_root).sync()
+    return write_res
+
+
 def op_checkpoint(
     target: ResolvedTarget,
     *,
@@ -768,12 +789,11 @@ def op_checkpoint(
     )
 
     short_goal = goal.replace("\n", " ")[:60]
-    write_res = write_vault_files(
-        target.vault_root,
+    write_res = _commit_and_sync(
+        target,
         {now_rel: content},
         commit_message=f"sb(checkpoint): {short_goal}",
     )
-    VaultIndex(target.vault_root).sync()
     return {
         "vault": target.vault_alias,
         "path": now_rel,
@@ -856,11 +876,8 @@ def op_capture(
             "created": today,
             "updated": today,
         }
-        repo_alias = target.effective_repo_alias or (
-            repo_status.repo_root.name if repo_status is not None else None
-        )
-        if repo_alias:
-            fm_fields["repo"] = repo_alias
+        if target.effective_repo_alias:
+            fm_fields["repo"] = target.effective_repo_alias
         if paths:
             fm_fields["paths"] = list(paths)
         if paths and repo_status and repo_status.head_sha:
@@ -870,12 +887,11 @@ def op_capture(
         fm_fields["tags"] = list(tags) if tags else [validated_target.value]
         content = render_frontmatter(fm_fields) + f"\n# {title}\n\n{body}\n"
 
-    write_res = write_vault_files(
-        target.vault_root,
+    write_res = _commit_and_sync(
+        target,
         {rel_path: content},
         commit_message=f"sb(capture): {rel_path}",
     )
-    VaultIndex(target.vault_root).sync()
     return {
         "vault": target.vault_alias,
         "path": rel_path,
@@ -943,15 +959,14 @@ def op_decide(
     new_log = f"{existing_log}\n- {today}: Recorded {adr_id} ({title}) in `wiki/decisions.md`.\n"
 
     short_title = title.replace("\n", " ")[:50]
-    write_res = write_vault_files(
-        target.vault_root,
+    write_res = _commit_and_sync(
+        target,
         {
             "wiki/decisions.md": new_decisions,
             "wiki/log.md": new_log,
         },
         commit_message=f"sb(decide): {adr_id} {short_title}",
     )
-    VaultIndex(target.vault_root).sync()
     return {
         "vault": target.vault_alias,
         "adr_id": adr_id,

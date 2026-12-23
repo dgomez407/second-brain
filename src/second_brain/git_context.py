@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
-from typing import Literal
+from typing import Any
 
 from second_brain.paths import find_git_root
 from second_brain.security import scrubbed_env
@@ -24,7 +25,13 @@ __all__ = [
     "run_git",
 ]
 
-StalenessStatus = Literal["fresh", "stale", "unverified", "unknown"]
+
+class StalenessStatus(StrEnum):
+    FRESH = "fresh"
+    STALE = "stale"
+    UNVERIFIED = "unverified"
+    UNKNOWN = "unknown"
+
 
 # Safe git ref / commit SHA pattern: rejects leading '-', whitespace, control chars, and '..'
 _SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@-]{0,127}$")
@@ -39,6 +46,16 @@ class RepoStatus:
     dirty_files: tuple[str, ...]
     recent_commits: tuple[str, ...]
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "branch": self.branch,
+            "head_sha": self.head_sha,
+            "is_worktree": self.is_worktree,
+            "dirty_count": len(self.dirty_files),
+            "dirty_sample": list(self.dirty_files[:10]),
+            "recent_commits": list(self.recent_commits),
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class StalenessReport:
@@ -46,6 +63,14 @@ class StalenessReport:
     verified_commit: str | None
     commits_since: int
     recent_changes: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": str(self.status),
+            "verified_commit": self.verified_commit,
+            "commits_since": self.commits_since,
+            "recent_changes": list(self.recent_changes),
+        }
 
 
 def is_safe_git_ref(ref: str) -> bool:
@@ -82,6 +107,13 @@ def run_git(
             returncode=124,
             stdout="",
             stderr=f"git timed out after {timeout}s: {exc}",
+        )
+    except FileNotFoundError as exc:
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=127,
+            stdout="",
+            stderr=f"git executable not found on PATH: {exc}",
         )
 
 
@@ -202,14 +234,14 @@ def check_paths_staleness(
     """Check whether git history has modified matched paths since *verified_commit*."""
     if not verified_commit:
         return StalenessReport(
-            status="unverified",
+            status=StalenessStatus.UNVERIFIED,
             verified_commit=None,
             commits_since=0,
             recent_changes=(),
         )
     if repo_root is None or not is_safe_git_ref(verified_commit):
         return StalenessReport(
-            status="unknown",
+            status=StalenessStatus.UNKNOWN,
             verified_commit=verified_commit,
             commits_since=0,
             recent_changes=(),
@@ -218,7 +250,7 @@ def check_paths_staleness(
     verify_proc = run_git(repo_root, ["rev-parse", "--verify", f"{verified_commit}^{{commit}}"])
     if verify_proc.returncode != 0:
         return StalenessReport(
-            status="unknown",
+            status=StalenessStatus.UNKNOWN,
             verified_commit=verified_commit,
             commits_since=0,
             recent_changes=(),
@@ -231,7 +263,7 @@ def check_paths_staleness(
     )
     if not pathspecs:
         return StalenessReport(
-            status="fresh",
+            status=StalenessStatus.FRESH,
             verified_commit=verified_commit,
             commits_since=0,
             recent_changes=(),
@@ -241,7 +273,7 @@ def check_paths_staleness(
     log_proc = run_git(repo_root, cmd)
     if log_proc.returncode != 0:
         return StalenessReport(
-            status="unknown",
+            status=StalenessStatus.UNKNOWN,
             verified_commit=verified_commit,
             commits_since=0,
             recent_changes=(),
@@ -250,13 +282,13 @@ def check_paths_staleness(
     lines = [line.strip() for line in log_proc.stdout.splitlines() if line.strip()]
     if not lines:
         return StalenessReport(
-            status="fresh",
+            status=StalenessStatus.FRESH,
             verified_commit=verified_commit,
             commits_since=0,
             recent_changes=(),
         )
     return StalenessReport(
-        status="stale",
+        status=StalenessStatus.STALE,
         verified_commit=verified_commit,
         commits_since=len(lines),
         recent_changes=tuple(lines[:5]),

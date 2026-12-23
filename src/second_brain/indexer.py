@@ -13,7 +13,7 @@ import sqlite3
 from typing import Any, Literal
 
 from second_brain.db import decode_json_str_tuple, open_vault_db, vault_db_path
-from second_brain.frontmatter import extract_adr_anchors, extract_adr_headings, parse_markdown
+from second_brain.frontmatter import AdrAnchor, ParsedNote, extract_adr_anchors, extract_adr_headings, parse_markdown
 from second_brain.git_context import match_repo_paths
 from second_brain.paths import (
     PathContainmentError,
@@ -72,10 +72,6 @@ class SearchHit:
     sources: tuple[str, ...]
     neighbors: tuple[NeighborLink, ...]
 
-    @property
-    def score_label(self) -> str:
-        return ""
-
     def to_dict(self) -> dict[str, Any]:
         return {
             "path": self.rel_path,
@@ -118,6 +114,22 @@ class IndexSummary:
     title: str
     kind: str
     tags: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.rel_path,
+            "title": self.title,
+            "kind": self.kind,
+            "tags": list(self.tags),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedDoc:
+    mtime_ns: int
+    digest: str
+    parsed: ParsedNote
+    adr_anchors: tuple[AdrAnchor, ...]
 
 
 def _build_fts_query(raw_query: str, *, operator: str = "AND") -> str:
@@ -173,6 +185,35 @@ class VaultIndex:
         self.vault_root = assert_vault_dir_safe(vault_root)
         self.db_path = vault_db_path(self.vault_root)
 
+    @staticmethod
+    def _prepare_disk_doc(
+        rel: str,
+        fpath: Path,
+        mtime_ns: int,
+        *,
+        prev_sha256: str | None = None,
+    ) -> _PreparedDoc | str | None:
+        """Read/hash/parse one Markdown file outside SQLite.
+
+        Returns ``digest`` (str) when content hash matches *prev_sha256* (mtime-only update),
+        ``_PreparedDoc`` when re-indexing is needed, or ``None`` if the file vanished.
+        """
+        try:
+            raw_bytes = fpath.read_bytes()
+        except OSError:
+            return None
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        if prev_sha256 is not None and prev_sha256 == digest:
+            return digest
+        text = raw_bytes.decode("utf-8", errors="replace")
+        parsed = parse_markdown(text, rel_path=rel)
+        anchors = (
+            tuple(extract_adr_anchors(parsed.body))
+            if rel.lower() == "wiki/decisions.md"
+            else ()
+        )
+        return _PreparedDoc(mtime_ns=mtime_ns, digest=digest, parsed=parsed, adr_anchors=anchors)
+
     def sync(self) -> SyncStats:
         """Incrementally synchronize the FTS5 + link graph index from Markdown files on disk."""
         disk_files: dict[str, tuple[Path, int]] = {}
@@ -183,23 +224,44 @@ class VaultIndex:
                 continue
             disk_files[rel] = (fpath, mtime_ns)
 
-        # Fast read-only check when DB already exists to avoid write locks on no-op syncs
+        # 1. Read-only snapshot + disk reads/hashing/parsing strictly OUTSIDE SQLite write locks
+        existing_ro: dict[str, tuple[int, str]] = {}
         if self.db_path.is_file():
             with open_vault_db(self.vault_root, readonly=True) as ro_conn:
-                existing_ro: dict[str, int] = {
-                    str(r["rel_path"]): int(r["mtime_ns"])
-                    for r in ro_conn.execute("SELECT rel_path, mtime_ns FROM documents")
+                existing_ro = {
+                    str(r["rel_path"]): (int(r["mtime_ns"]), str(r["sha256"]))
+                    for r in ro_conn.execute("SELECT rel_path, mtime_ns, sha256 FROM documents")
                 }
             if set(existing_ro) == set(disk_files) and all(
-                existing_ro[rel] == info[1] for rel, info in disk_files.items()
+                existing_ro[rel][0] == info[1] for rel, info in disk_files.items()
             ):
                 return SyncStats(scanned=len(disk_files), added=0, updated=0, removed=0)
+
+        mtime_only: dict[str, tuple[int, str]] = {}
+        prepared: dict[str, _PreparedDoc] = {}
+        for rel, (fpath, mtime_ns) in disk_files.items():
+            prev_ro = existing_ro.get(rel)
+            if prev_ro is not None and prev_ro[0] == mtime_ns:
+                continue
+            outcome = self._prepare_disk_doc(
+                rel,
+                fpath,
+                mtime_ns,
+                prev_sha256=prev_ro[1] if prev_ro is not None else None,
+            )
+            if isinstance(outcome, str):
+                mtime_only[rel] = (mtime_ns, outcome)
+            elif outcome is not None:
+                prepared[rel] = outcome
 
         added = 0
         updated = 0
         removed = 0
 
+        # 2. Apply prepared mutations atomically under BEGIN IMMEDIATE
         with open_vault_db(self.vault_root, readonly=False) as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             existing: dict[str, tuple[int, str]] = {
                 str(r["rel_path"]): (int(r["mtime_ns"]), str(r["sha256"]))
                 for r in conn.execute("SELECT rel_path, mtime_ns, sha256 FROM documents")
@@ -216,20 +278,27 @@ class VaultIndex:
                 prev = existing.get(rel)
                 if prev is not None and prev[0] == mtime_ns:
                     continue
-                try:
-                    raw_bytes = fpath.read_bytes()
-                except OSError:
-                    continue
-                digest = hashlib.sha256(raw_bytes).hexdigest()
-                if prev is not None and prev[1] == digest:
+                if rel in mtime_only and prev is not None and prev[1] == mtime_only[rel][1]:
                     conn.execute(
                         "UPDATE documents SET mtime_ns = ? WHERE rel_path = ?",
-                        (mtime_ns, rel),
+                        (mtime_only[rel][0], rel),
                     )
                     continue
 
-                text = raw_bytes.decode("utf-8", errors="replace")
-                parsed = parse_markdown(text, rel_path=rel)
+                doc = prepared.get(rel)
+                if doc is None:
+                    fallback = self._prepare_disk_doc(rel, fpath, mtime_ns)
+                    if not isinstance(fallback, _PreparedDoc):
+                        continue
+                    doc = fallback
+                if prev is not None and prev[1] == doc.digest:
+                    conn.execute(
+                        "UPDATE documents SET mtime_ns = ? WHERE rel_path = ?",
+                        (doc.mtime_ns, rel),
+                    )
+                    continue
+
+                parsed = doc.parsed
                 paths_json = json.dumps(list(parsed.paths))
                 sources_json = json.dumps(list(parsed.sources))
                 tags_json = json.dumps(list(parsed.tags))
@@ -245,8 +314,8 @@ class VaultIndex:
                         rel,
                         parsed.title,
                         parsed.kind,
-                        mtime_ns,
-                        digest,
+                        doc.mtime_ns,
+                        doc.digest,
                         parsed.repo,
                         parsed.commit,
                         paths_json,
@@ -276,26 +345,25 @@ class VaultIndex:
                         (rel, target),
                     )
                 conn.execute("DELETE FROM adr_anchors WHERE rel_path = ?", (rel,))
-                if rel.lower() == "wiki/decisions.md":
-                    for anchor in extract_adr_anchors(parsed.body):
-                        conn.execute(
-                            """
-                            INSERT OR REPLACE INTO adr_anchors(
-                                anchor_id, rel_path, adr_id, title, repo, commit_sha,
-                                paths_json, sources_json
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                f"{rel}#{anchor.adr_id}",
-                                rel,
-                                anchor.adr_id,
-                                anchor.title,
-                                anchor.repo,
-                                anchor.commit,
-                                json.dumps(list(anchor.paths)),
-                                json.dumps(list(anchor.sources)),
-                            ),
-                        )
+                for anchor in doc.adr_anchors:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO adr_anchors(
+                            anchor_id, rel_path, adr_id, title, repo, commit_sha,
+                            paths_json, sources_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            f"{rel}#{anchor.adr_id}",
+                            rel,
+                            anchor.adr_id,
+                            anchor.title,
+                            anchor.repo,
+                            anchor.commit,
+                            json.dumps(list(anchor.paths)),
+                            json.dumps(list(anchor.sources)),
+                        ),
+                    )
                 if prev is None:
                     added += 1
                 else:

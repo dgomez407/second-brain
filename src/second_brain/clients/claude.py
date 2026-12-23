@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import cache
 from pathlib import Path
 import re
 from typing import Any
@@ -26,6 +27,18 @@ __all__ = ["ClaudeAdapter"]
 _SERVER_NAME = "second-brain"
 
 
+@cache
+def _hook_entry_patterns(subcommand: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
+    escaped = re.escape(subcommand)
+    return (
+        re.compile(rf"(?:^|\s)hook\s+{escaped}\s+--client\s+claude$", re.IGNORECASE),
+        re.compile(
+            rf"""(?:^|[\s/\\'"`])(?:sb(?:\.exe|\.cmd|\.bat)?|second[-_]brain(?:\.exe)?|-m\s+second_brain)['"`]?\s+hook\s+{escaped}(?:\s+--client\s+claude)?$""",
+            re.IGNORECASE,
+        ),
+    )
+
+
 def _is_sb_hook_entry(item: Any, subcommand: str, *, expected_cmd: str | None = None) -> bool:
     """Return True if *item* is a Second Brain-managed Claude hook entry for *subcommand*."""
     if not isinstance(item, dict):
@@ -33,19 +46,7 @@ def _is_sb_hook_entry(item: Any, subcommand: str, *, expected_cmd: str | None = 
     hooks_list = item.get("hooks")
     if not isinstance(hooks_list, list):
         return False
-    # Recognize:
-    # 1. Exact expected_cmd emitted by install()
-    # 2. Any command carrying `--client claude` alongside `hook <subcommand>` (supports custom wrappers)
-    # 3. Recognizable Second Brain executable (`sb`, `second-brain`, `second_brain`, `-m second_brain`)
-    #    followed by `hook <subcommand>` (with optional `--client claude`)
-    claude_flagged_re = re.compile(
-        rf"(?:^|\s)hook\s+{re.escape(subcommand)}\s+--client\s+claude$",
-        re.IGNORECASE,
-    )
-    sb_binary_re = re.compile(
-        rf"""(?:^|[\s/\\'"`])(?:sb(?:\.exe|\.cmd|\.bat)?|second[-_]brain(?:\.exe)?|-m\s+second_brain)['"`]?\s+hook\s+{re.escape(subcommand)}(?:\s+--client\s+claude)?$""",
-        re.IGNORECASE,
-    )
+    claude_flagged_re, sb_binary_re = _hook_entry_patterns(subcommand)
     for entry in hooks_list:
         if not isinstance(entry, dict) or entry.get("type") != "command":
             continue

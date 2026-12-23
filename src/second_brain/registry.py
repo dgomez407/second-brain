@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 import json
 import os
@@ -17,6 +17,7 @@ from second_brain.errors import SecondBrainError
 from second_brain.fs import write_text_atomic
 from second_brain.paths import (
     PathContainmentError,
+    assert_vault_dir_safe,
     find_git_root,
     is_symlink_or_junction,
     normalize_user_path,
@@ -355,9 +356,10 @@ class Registry:
         set_default: bool = False,
     ) -> VaultRecord:
         """Register or update a vault directory by alias."""
-        resolved = vault_path.resolve()
-        if is_symlink_or_junction(vault_path) or not resolved.is_dir():
-            raise RegistryError(f"Vault path must be an existing directory (not symlink): {vault_path}")
+        try:
+            resolved = assert_vault_dir_safe(vault_path)
+        except PathContainmentError as exc:
+            raise RegistryError(f"Vault path must be an existing directory (not symlink): {vault_path}") from exc
 
         chosen_alias = validate_slug(alias) if alias is not None else slugify(resolved.name, fallback="vault")
 
@@ -368,13 +370,7 @@ class Registry:
                 for existing_rec in state.vaults.values():
                     if path_match_key(existing_rec.path) == target_key:
                         if set_default and state.default_vault != existing_rec.alias:
-                            new_state = RegistryState(
-                                version=REGISTRY_SCHEMA_VERSION,
-                                default_vault=existing_rec.alias,
-                                vaults=state.vaults,
-                                attachments=state.attachments,
-                            )
-                            self._save_state(new_state)
+                            self._save_state(replace(state, default_vault=existing_rec.alias))
                         return existing_rec
 
             vaults = dict(state.vaults)
@@ -392,13 +388,7 @@ class Registry:
             default_vault = state.default_vault
             if set_default or default_vault is None:
                 default_vault = chosen_alias
-            new_state = RegistryState(
-                version=REGISTRY_SCHEMA_VERSION,
-                default_vault=default_vault,
-                vaults=vaults,
-                attachments=state.attachments,
-            )
-            self._save_state(new_state)
+            self._save_state(replace(state, default_vault=default_vault, vaults=vaults))
             return record
 
     def _resolve_vault_selector(self, state: RegistryState, selector: str) -> tuple[VaultRecord, bool]:
@@ -411,10 +401,11 @@ class Registry:
         except PathContainmentError as exc:
             raise RegistryError(f"Unknown vault alias and invalid path: {selector!r}") from exc
 
-        if cand.exists() and cand.is_dir():
-            if is_symlink_or_junction(cand):
-                raise RegistryError(f"Vault path must not be a symlink or junction: {cand}")
-            resolved = cand.resolve()
+        if os.path.lexists(cand):
+            try:
+                resolved = assert_vault_dir_safe(cand)
+            except PathContainmentError as exc:
+                raise RegistryError(str(exc)) from exc
             target_key = path_match_key(resolved)
             for existing in state.vaults.values():
                 if path_match_key(existing.path) == target_key:
@@ -467,13 +458,7 @@ class Registry:
                 attached_at=_utc_now(),
             )
             attachments[key] = record
-            new_state = RegistryState(
-                version=REGISTRY_SCHEMA_VERSION,
-                default_vault=default_vault,
-                vaults=vaults,
-                attachments=attachments,
-            )
-            self._save_state(new_state)
+            self._save_state(replace(state, default_vault=default_vault, vaults=vaults, attachments=attachments))
             return (record, vault_rec)
 
     def detach(self, repo_path: Path) -> AttachmentRecord:
@@ -485,13 +470,7 @@ class Registry:
                 raise RegistryError(f"Workspace is not attached: {repo_path.resolve()}")
             attachments = dict(state.attachments)
             removed = attachments.pop(key)
-            new_state = RegistryState(
-                version=REGISTRY_SCHEMA_VERSION,
-                default_vault=state.default_vault,
-                vaults=state.vaults,
-                attachments=attachments,
-            )
-            self._save_state(new_state)
+            self._save_state(replace(state, attachments=attachments))
             return removed
 
     def resolve_workspace(self, start_path: Path) -> ResolvedWorkspace | None:

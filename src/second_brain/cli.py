@@ -1,16 +1,16 @@
-"""Thin Second Brain v2 CLI adapter (`sb`): lazy imports, uniform error handling, exit code 2."""
+"""Thin Second Brain v2 CLI adapter (`sb`): lazy imports, Command-as-Data dispatch, exit code 2."""
 
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 import json
-import os
 from pathlib import Path
 import sys
-from typing import TYPE_CHECKING, Any, NoReturn
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, NoReturn, Protocol
 
-import second_brain
 from second_brain import __version__
 from second_brain.errors import SecondBrainError, UsageError
 
@@ -79,7 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument(
         "--clients",
         required=True,
-        help="Comma-separated list: agy, claude, codex, gemini, miniagent.",
+        help="Comma-separated client adapters (agy, claude, codex, gemini, miniagent).",
     )
     p_install.add_argument("--readonly", action="store_true", help="Configure MCP server in --readonly mode.")
     p_install.add_argument("--command", dest="mcp_command", default="sb", help="MCP executable (default: sb).")
@@ -161,6 +161,7 @@ def _emit_json(payload: dict[str, Any]) -> int:
 
 
 def _cmd_init(args: argparse.Namespace, *, as_json: bool, console: Console) -> int:
+    from second_brain.vault import MANIFEST_SCHEMA_VERSION
     from second_brain.workspace import init_and_register_vault
 
     alias = _parse_opt_slug(args.alias)
@@ -177,7 +178,7 @@ def _cmd_init(args: argparse.Namespace, *, as_json: bool, console: Console) -> i
         return _emit_json(res.to_dict())
 
     console.ok(f"Initialized Second Brain v2 vault '{res.vault.alias}' at {res.vault.path}")
-    console.info(f"Created {len(res.init.created_files)} files (manifest schema v3).")
+    console.info(f"Created {len(res.init.created_files)} files (manifest schema v{MANIFEST_SCHEMA_VERSION}).")
     if res.init.initial_commit_created:
         console.ok("Created initial git commit and installed pre-commit guard.")
     for warn in res.init.warnings:
@@ -219,7 +220,8 @@ def _cmd_detach(args: argparse.Namespace, *, as_json: bool, console: Console) ->
     return 0
 
 
-def _cmd_list(*, as_json: bool, console: Console) -> int:
+def _cmd_list(args: argparse.Namespace, *, as_json: bool, console: Console) -> int:
+    del args
     from second_brain.workspace import collect_registry_snapshot
 
     snapshot = collect_registry_snapshot()
@@ -263,15 +265,20 @@ def _cmd_doctor(args: argparse.Namespace, *, as_json: bool, console: Console) ->
     return 0 if report.ok else 1
 
 
+def _cmd_mcp(args: argparse.Namespace, *, as_json: bool, console: Console) -> int:
+    del as_json, console
+    from second_brain.mcp_server import serve_stdio
+
+    return serve_stdio(readonly=bool(args.readonly))
+
+
 def _cmd_search(args: argparse.Namespace, *, as_json: bool, console: Console) -> int:
+    from second_brain.indexer import SearchHit
     from second_brain.registry import Registry
-    from second_brain.workspace import op_search, resolve_target
+    from second_brain.vectors import HybridSearchHit
+    from second_brain.workspace import op_search, resolve_target, validate_search_args
 
-    if not args.query.strip():
-        raise UsageError("Search query must not be empty.")
-    if not (1 <= args.limit <= 50):
-        raise UsageError("--limit must be between 1 and 50.")
-
+    validate_search_args(args.query, args.limit)
     target = resolve_target(Registry(), args.workspace)
     result = op_search(
         target,
@@ -290,7 +297,12 @@ def _cmd_search(args: argparse.Namespace, *, as_json: bool, console: Console) ->
     console.info(f"Found {len(result.hits)} match(es) in vault '{result.vault}' ({result.mode}):")
     for idx, hit in enumerate(result.hits):
         glyph = console.last_branch if idx == len(result.hits) - 1 else console.branch
-        console.write_line(f"  {glyph} [{hit.kind}] {hit.rel_path} — {hit.title}{hit.score_label}")
+        match hit:
+            case HybridSearchHit(rrf_score=score):
+                score_suffix = f" (rrf={score})"
+            case SearchHit():
+                score_suffix = ""
+        console.write_line(f"  {glyph} [{hit.kind}] {hit.rel_path} — {hit.title}{score_suffix}")
         if hit.snippet:
             console.write_line(f"      {hit.snippet}")
         if hit.neighbors:
@@ -302,11 +314,9 @@ def _cmd_search(args: argparse.Namespace, *, as_json: bool, console: Console) ->
 def _cmd_install(args: argparse.Namespace, *, as_json: bool, console: Console) -> int:
     from second_brain.clients import install_clients
 
-    clients = [c.strip().lower() for c in args.clients.split(",") if c.strip()]
     target_override = _parse_user_path(args.target_dir) if args.target_dir is not None else None
-
     results = install_clients(
-        clients,
+        args.clients.split(","),
         target=target_override,
         command=args.mcp_command,
         readonly=bool(args.readonly),
@@ -328,7 +338,8 @@ def _cmd_install(args: argparse.Namespace, *, as_json: bool, console: Console) -
     return 0
 
 
-def _cmd_hook(args: argparse.Namespace) -> int:
+def _cmd_hook(args: argparse.Namespace, *, as_json: bool, console: Console) -> int:
+    del as_json, console
     from second_brain.hooks import run_hook_stdin
 
     stdin_buf = getattr(sys.stdin, "buffer", None)
@@ -343,7 +354,8 @@ def _cmd_hook(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_capture_worker(args: argparse.Namespace) -> int:
+def _cmd_capture_worker(args: argparse.Namespace, *, as_json: bool, console: Console) -> int:
+    del as_json, console
     from second_brain.episodic import capture_from_transcript
     from second_brain.paths import normalize_user_path
 
@@ -360,12 +372,15 @@ def _cmd_capture_worker(args: argparse.Namespace) -> int:
 
 
 def _cmd_consolidate(args: argparse.Namespace, *, as_json: bool, console: Console) -> int:
-    from second_brain.consolidate import build_consolidation_digest_for_target
+    del console
+    from second_brain.consolidate import (
+        build_consolidation_digest_for_target,
+        validate_consolidation_days,
+    )
     from second_brain.registry import Registry
     from second_brain.workspace import resolve_target
 
-    if not (1 <= args.days <= 365):
-        raise UsageError("--days must be between 1 and 365.")
+    validate_consolidation_days(args.days)
     if as_json and args.out_format == "md":
         raise UsageError("Incompatible flags: --json cannot be combined with --format md.")
 
@@ -385,8 +400,7 @@ def _cmd_build(args: argparse.Namespace, *, as_json: bool, console: Console) -> 
     if args.verify:
         if args.shims or args.source_date_epoch is not None:
             raise UsageError("Incompatible flags: --verify cannot be combined with --shims or --source-date-epoch.")
-        pyz_target = target if target is not None else (Path.cwd() / "dist" / "sb.pyz")
-        result = verify_pyz(pyz_target)
+        result = verify_pyz(target)
         if as_json:
             return _emit_json(result.to_dict())
         console.pass_(
@@ -410,22 +424,60 @@ def _cmd_build(args: argparse.Namespace, *, as_json: bool, console: Console) -> 
     return 0
 
 
-def _format_import_error(exc: ImportError) -> str:
-    pkg_file = getattr(second_brain, "__file__", None)
-    location = exc.path or (str(Path(pkg_file).resolve().parent) if isinstance(pkg_file, str) and pkg_file else None)
-    hints: list[str] = []
-    if location:
-        hints.append(f"loaded from {location}")
-    if os.environ.get("PYTHONPATH", "").strip():
-        hints.append("PYTHONPATH is set")
-    if os.environ.get("VIRTUAL_ENV", "").strip():
-        hints.append("VIRTUAL_ENV is active")
-    context = f" ({'; '.join(hints)})" if hints else ""
-    return (
-        f"Broken or stale second-brain installation: {exc}{context}. "
-        "Reinstall via `uv tool install --force --reinstall --no-cache .` "
-        "or run `sb doctor` for diagnostics."
-    )
+class _CommandHandler(Protocol):
+    def __call__(
+        self,
+        args: argparse.Namespace,
+        *,
+        as_json: bool,
+        console: Console,
+    ) -> int: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _CliCommand:
+    handler: _CommandHandler
+    allow_json: bool = True
+    json_rejection: str = ""
+    quiet_errors: bool = False
+
+
+_COMMANDS: Mapping[str, _CliCommand] = MappingProxyType(
+    {
+        "init": _CliCommand(handler=_cmd_init),
+        "attach": _CliCommand(handler=_cmd_attach),
+        "detach": _CliCommand(handler=_cmd_detach),
+        "list": _CliCommand(handler=_cmd_list),
+        "doctor": _CliCommand(handler=_cmd_doctor),
+        "mcp": _CliCommand(
+            handler=_cmd_mcp,
+            allow_json=False,
+            json_rejection="--json cannot be combined with `sb mcp` (stdio JSON-RPC mode).",
+        ),
+        "search": _CliCommand(handler=_cmd_search),
+        "install": _CliCommand(handler=_cmd_install),
+        "hook": _CliCommand(
+            handler=_cmd_hook,
+            allow_json=False,
+            json_rejection="--json cannot be combined with `sb hook` (always emits hook JSON).",
+        ),
+        "_capture-worker": _CliCommand(handler=_cmd_capture_worker, quiet_errors=True),
+        "consolidate": _CliCommand(handler=_cmd_consolidate),
+        "build": _CliCommand(handler=_cmd_build),
+    }
+)
+
+
+def _format_import_error_safe(exc: ImportError) -> str:
+    try:
+        from second_brain.doctor import format_import_error
+
+        return format_import_error(exc)
+    except Exception:
+        return (
+            f"Broken or stale second-brain installation: {exc}. "
+            "Reinstall via `uv tool install --force --reinstall --no-cache .`."
+        )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -445,48 +497,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help(sys.stderr)
         return 2
 
-    try:
-        match args.command:
-            case "init":
-                return _cmd_init(args, as_json=bool(args.as_json), console=console)
-            case "attach":
-                return _cmd_attach(args, as_json=bool(args.as_json), console=console)
-            case "detach":
-                return _cmd_detach(args, as_json=bool(args.as_json), console=console)
-            case "list":
-                return _cmd_list(as_json=bool(args.as_json), console=console)
-            case "doctor":
-                return _cmd_doctor(args, as_json=bool(args.as_json), console=console)
-            case "mcp":
-                if args.as_json:
-                    raise UsageError("--json cannot be combined with `sb mcp` (stdio JSON-RPC mode).")
-                from second_brain.mcp_server import serve_stdio
+    cmd = _COMMANDS.get(args.command)
+    if cmd is None:
+        console.error(f"Unknown command: {args.command}")
+        return 2
 
-                return serve_stdio(readonly=bool(args.readonly))
-            case "search":
-                return _cmd_search(args, as_json=bool(args.as_json), console=console)
-            case "install":
-                return _cmd_install(args, as_json=bool(args.as_json), console=console)
-            case "hook":
-                if args.as_json:
-                    raise UsageError("--json cannot be combined with `sb hook` (always emits hook JSON).")
-                return _cmd_hook(args)
-            case "_capture-worker":
-                return _cmd_capture_worker(args)
-            case "consolidate":
-                return _cmd_consolidate(args, as_json=bool(args.as_json), console=console)
-            case "build":
-                return _cmd_build(args, as_json=bool(args.as_json), console=console)
-            case _:
-                raise UsageError(f"Unknown command: {args.command}")
+    try:
+        as_json = bool(args.as_json)
+        if as_json and not cmd.allow_json:
+            raise UsageError(cmd.json_rejection or f"--json cannot be combined with `sb {args.command}`.")
+        return cmd.handler(args, as_json=as_json, console=console)
     except UsageError as exc:
         console.error(str(exc))
         return 2
     except ImportError as exc:
-        if args.command != "_capture-worker":
-            console.error(_format_import_error(exc))
+        if not cmd.quiet_errors:
+            console.error(_format_import_error_safe(exc))
         return 1
     except (SecondBrainError, OSError) as exc:
-        if args.command != "_capture-worker":
+        if not cmd.quiet_errors:
             console.error(str(exc))
         return 1

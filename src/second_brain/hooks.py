@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 from typing import Any, Protocol, assert_never
+import zipimport
+
+import second_brain
 
 from second_brain.errors import SecondBrainError, UsageError
 from second_brain.paths import (
@@ -101,7 +106,8 @@ _GIT_CMD_PREFIX = rf"(?:^|[\s;&|()])git(?:\.exe)?{_GIT_GLOBAL_OPTS}"
 _SHELL_MUTATION_VERBS_RE = re.compile(
     r"(?i)(?:\b(?:rm|rmdir|del|erase|unlink|mv|move|rename|ren|cp|copy|ln|dd|install|tee|truncate|"
     r"chmod|chown|touch|remove-item|ri|move-item|mi|rename-item|rni|set-content|sc|add-content|ac|"
-    r"out-file|clear-content|clc|new-item|ni|sed\s+-i|perl\s+-i|python(?:3(?:\.\d+)?)?\s+-c)\b|>>?)"
+    r"out-file|clear-content|clc|new-item|ni|sed\s+-i|perl\s+-i|"
+    r"python(?:3(?:\.\d+)?)?(?:\.exe)?\s+-c|py(?:\.exe)?\s+(?:-\d(?:\.\d+)?\s+)?-c)\b|>>?)"
 )
 _GIT_MUTATION_SUBCMD_RE = re.compile(
     rf"(?i){_GIT_CMD_PREFIX}\s+(?:rm|mv|checkout|restore|reset|clean)\b"
@@ -123,8 +129,12 @@ def _shell_touches_protected_vault_segment(command: str) -> bool:
     return bool(_PROTECTED_SHELL_RE.search(command))
 
 
-def _matches_vault_path_in_command(command: str, vault_root: Path) -> bool:
-    cmd_norm = command.replace("\\", "/").lower()
+def _matches_vault_path_in_command(
+    command: str,
+    vault_root: Path,
+    workspace_paths: Sequence[Path] = (),
+) -> bool:
+    cmd_norm = re.sub(r"/+", "/", command.replace("\\", "/").lower())
     resolved = vault_root.resolve()
     v_posix = resolved.as_posix().lower()
     if v_posix in cmd_norm:
@@ -135,10 +145,18 @@ def _matches_vault_path_in_command(command: str, vault_root: Path) -> bool:
             return True
     try:
         home_rel = resolved.relative_to(Path.home().resolve()).as_posix().lower()
-        if f"~/{home_rel}" in cmd_norm:
-            return True
+        for home_prefix in ("~/", "$home/", "${home}/", "%userprofile%/", "$env:userprofile/"):
+            if f"{home_prefix}{home_rel}" in cmd_norm:
+                return True
     except ValueError:
         pass
+    for ws in workspace_paths:
+        try:
+            rel_from_ws = os.path.relpath(resolved, ws.resolve()).replace("\\", "/").lower()
+        except ValueError:
+            continue
+        if rel_from_ws and rel_from_ws != "." and rel_from_ws in cmd_norm:
+            return True
     return False
 
 
@@ -182,6 +200,8 @@ class HookDecision:
 class _HookWire(Protocol):
     """Internal wire dialect seam separating harness JSON framing from guard policy."""
 
+    def matches_payload(self, payload: dict[str, Any], *, for_stop: bool = False) -> bool: ...
+
     def extract_pre_tool(self, payload: dict[str, Any]) -> tuple[str, dict[str, Any]] | None: ...
 
     def encode_pre_tool(self, decision: HookDecision) -> dict[str, Any]: ...
@@ -193,6 +213,11 @@ class _HookWire(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class _AgyWire:
+    def matches_payload(self, payload: dict[str, Any], *, for_stop: bool = False) -> bool:
+        if for_stop:
+            return "conversationId" in payload or "transcriptPath" in payload
+        return "toolCall" in payload
+
     def extract_pre_tool(self, payload: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
         tool_call = payload.get("toolCall")
         if isinstance(tool_call, dict):
@@ -225,6 +250,15 @@ class _AgyWire:
 
 @dataclass(frozen=True, slots=True)
 class _ClaudeWire:
+    def matches_payload(self, payload: dict[str, Any], *, for_stop: bool = False) -> bool:
+        if for_stop:
+            return (
+                "session_id" in payload
+                or "transcript_path" in payload
+                or payload.get("hook_event_name") == "Stop"
+            )
+        return "tool_name" in payload or payload.get("hook_event_name") == "PreToolUse"
+
     def extract_pre_tool(self, payload: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
         name = payload.get("tool_name")
         args = payload.get("tool_input", {})
@@ -261,18 +295,6 @@ _AGY_WIRE: _HookWire = _AgyWire()
 _CLAUDE_WIRE: _HookWire = _ClaudeWire()
 
 
-def _is_claude_pre_tool_payload(payload: dict[str, Any]) -> bool:
-    return "tool_name" in payload or payload.get("hook_event_name") == "PreToolUse"
-
-
-def _is_claude_stop_payload(payload: dict[str, Any]) -> bool:
-    return (
-        "session_id" in payload
-        or "transcript_path" in payload
-        or payload.get("hook_event_name") == "Stop"
-    )
-
-
 def _select_wire(
     *,
     client: HookClient | str | None,
@@ -292,9 +314,9 @@ def _select_wire(
             case _:
                 assert_never(client_enum)
     if isinstance(payload, dict):
-        is_claude = _is_claude_stop_payload(payload) if for_stop else _is_claude_pre_tool_payload(payload)
-        if is_claude:
-            return _CLAUDE_WIRE
+        for wire in (_CLAUDE_WIRE, _AGY_WIRE):
+            if wire.matches_payload(payload, for_stop=for_stop):
+                return wire
     return _AGY_WIRE
 
 
@@ -462,7 +484,7 @@ def _evaluate_pre_tool(
         touches_protected = _shell_touches_protected_vault_segment(cmd)
 
         for vault in vaults:
-            if _matches_vault_path_in_command(cmd, vault.path) and (
+            if _matches_vault_path_in_command(cmd, vault.path, workspace_paths=workspace_paths) and (
                 git_cfg_mutation or touches_raw or touches_protected
             ):
                 return HookDecision(
@@ -533,17 +555,20 @@ def handle_pre_tool(
     return wire.encode_pre_tool(decision)
 
 
-def _default_spawn_capture_worker(
+def _build_capture_worker_cmd(
     *,
     vault_root: Path,
     workspace_root: Path,
     conversation_id: str,
     transcript_path: Path,
-) -> None:
-    cmd = [
-        sys.executable,
-        "-m",
-        "second_brain",
+) -> list[str]:
+    loader = getattr(second_brain, "__loader__", None)
+    if isinstance(loader, zipimport.zipimporter) and Path(loader.archive).is_file():
+        prefix = [sys.executable, str(Path(loader.archive).resolve())]
+    else:
+        prefix = [sys.executable, "-m", "second_brain"]
+    return [
+        *prefix,
         "_capture-worker",
         "--vault",
         str(vault_root),
@@ -554,6 +579,21 @@ def _default_spawn_capture_worker(
         "--transcript",
         str(transcript_path),
     ]
+
+
+def _default_spawn_capture_worker(
+    *,
+    vault_root: Path,
+    workspace_root: Path,
+    conversation_id: str,
+    transcript_path: Path,
+) -> None:
+    cmd = _build_capture_worker_cmd(
+        vault_root=vault_root,
+        workspace_root=workspace_root,
+        conversation_id=conversation_id,
+        transcript_path=transcript_path,
+    )
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,

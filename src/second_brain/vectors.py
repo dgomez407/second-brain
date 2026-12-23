@@ -78,10 +78,6 @@ class HybridSearchHit:
     neighbors: tuple[NeighborLink, ...]
     cosine_similarity: float | None = None
 
-    @property
-    def score_label(self) -> str:
-        return f" (rrf={self.rrf_score})"
-
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "path": self.rel_path,

@@ -268,7 +268,7 @@ def _infer_kind(rel_path: str, fm_type: Any) -> str:
 
 
 def parse_markdown(text: str, *, rel_path: str = "") -> ParsedNote:
-    """Parse an OKF Markdown note into structured frontmatter, body, and wikilinks."""
+    """Parse a Vault Markdown note into structured frontmatter, body, and wikilinks."""
     fm, body = _split_frontmatter(text)
     raw_title = fm.get("title")
     if isinstance(raw_title, str) and raw_title.strip():

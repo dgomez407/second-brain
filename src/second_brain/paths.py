@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+import sys
+import tempfile
 import unicodedata
 
 from second_brain.errors import SecondBrainError
@@ -13,6 +15,7 @@ __all__ = [
     "PathContainmentError",
     "VAULT_PROTECTED_DIRS",
     "VAULT_PROTECTED_EXACT",
+    "assert_no_symlink_ancestors",
     "assert_vault_dir_safe",
     "assert_vault_writable",
     "find_git_root",
@@ -84,10 +87,66 @@ _MD_FILENAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,126}[a-z0-9])?\.md$")
 
 def is_symlink_or_junction(path: Path) -> bool:
     """Return True if *path* is a symlink or a Windows NTFS junction."""
-    if path.is_symlink():
-        return True
-    is_junction = getattr(path, "is_junction", None)
-    return bool(is_junction()) if callable(is_junction) else False
+    return path.is_symlink() or path.is_junction()
+
+
+def _exempt_os_ancestors(candidate: Path, stop_at: Path | None) -> set[str]:
+    """Return normcased lexical ancestor directories above the security inspection anchor."""
+    exempt: set[str] = set()
+    cand_norm = os.path.normcase(str(candidate))
+
+    def _add_anchor_chain(anchor: Path) -> None:
+        for base in (Path(os.path.abspath(str(anchor))), anchor.resolve()):
+            base_norm = os.path.normcase(str(base))
+            if cand_norm == base_norm:
+                continue
+            prefix = base_norm if base_norm.endswith(os.sep) else (base_norm + os.sep)
+            if cand_norm.startswith(prefix):
+                for anc in (base, *base.parents):
+                    exempt.add(os.path.normcase(str(anc)))
+
+    if stop_at is not None:
+        _add_anchor_chain(stop_at.expanduser())
+        if exempt:
+            return exempt
+
+    # External targets: exempt OS-managed ancestor chains (e.g., macOS /var -> /private/var,
+    # /tmp -> /private/tmp, Linux /home -> /var/home) when candidate sits strictly inside them.
+    for os_anchor in (Path(tempfile.gettempdir()), Path.home(), Path.cwd()):
+        try:
+            _add_anchor_chain(os_anchor)
+        except OSError:
+            continue
+    if sys.platform == "darwin":
+        for mac_root in (Path("/tmp"), Path("/var"), Path("/etc")):
+            _add_anchor_chain(mac_root)
+    return exempt
+
+
+def assert_no_symlink_ancestors(
+    target: Path,
+    *,
+    stop_at: Path | None = None,
+    check_target: bool = True,
+    label: str = "Path",
+) -> None:
+    """Reject symlink/junction ancestors (and optionally *target* itself) without dereferencing.
+
+    When *stop_at* is provided and *target* sits lexically inside it, inspection starts immediately
+    beneath *stop_at* (avoiding false positives from OS root symlinks like macOS ``/var``).
+    Otherwise inspection walks every component below trusted OS roots (tempdir, home, cwd) with no
+    arbitrary depth cap.
+    """
+    cand = Path(os.path.abspath(str(target.expanduser())))
+    exempt = _exempt_os_ancestors(cand, stop_at)
+    chain = (*reversed(cand.parents), cand) if check_target else tuple(reversed(cand.parents))
+    for cur in chain:
+        if cur == cur.parent:
+            continue
+        if os.path.normcase(str(cur)) in exempt:
+            continue
+        if os.path.lexists(cur) and is_symlink_or_junction(cur):
+            raise PathContainmentError(f"{label} must not traverse a symlink or junction: {cur}")
 
 
 def reject_unsafe_raw_path(raw: str) -> str:

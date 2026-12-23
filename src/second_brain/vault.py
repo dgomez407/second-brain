@@ -10,7 +10,6 @@ from enum import StrEnum
 import json
 import os
 from pathlib import Path
-import stat
 import sys
 from typing import Any
 
@@ -69,6 +68,13 @@ _GIT_IDENTITY_ERROR_MARKERS: tuple[str, ...] = (
     "user.name",
     "user.email",
 )
+
+
+def _unstage_files(repo_root: Path, rel_paths: list[str]) -> None:
+    """Unstage *rel_paths* safely, falling back to `git rm --cached` when HEAD is unborn."""
+    reset_proc = run_git(repo_root, ["reset", "-q", "--", *rel_paths])
+    if reset_proc.returncode != 0:
+        run_git(repo_root, ["rm", "--cached", "-f", "-q", "--", *rel_paths])
 
 
 def _format_initial_commit_warning(stderr: str, stdout: str) -> str:
@@ -168,7 +174,7 @@ def default_vault_plane_files(today: str) -> dict[str, str]:
         "now.md": NOW_MD_TEMPLATE.format(today=today),
         "memory.md": MEMORY_MD_TEMPLATE,
         "wiki/index.md": INDEX_MD_TEMPLATE.format(today=today),
-        "wiki/log.md": LOG_MD_TEMPLATE.format(today=today),
+        "wiki/log.md": LOG_MD_TEMPLATE.format(today=today, schema=MANIFEST_SCHEMA_VERSION),
         "wiki/decisions.md": DECISIONS_MD_TEMPLATE.format(today=today),
     }
 
@@ -260,7 +266,8 @@ def ensure_vault_dirs(vault_root: Path) -> None:
 
 def install_pre_commit_hook(vault_root: Path) -> Path | None:
     """Install the generated v2 pre-commit hook into *vault_root* if it is a git repo/worktree."""
-    dot_git = vault_root / ".git"
+    resolved_root = assert_vault_dir_safe(vault_root)
+    dot_git = resolved_root / ".git"
     if not os.path.lexists(dot_git):
         return None
     if is_symlink_or_junction(dot_git):
@@ -270,20 +277,23 @@ def install_pre_commit_hook(vault_root: Path) -> Path | None:
         hook_path = dot_git / "hooks" / "pre-commit"
     else:
         # Git worktree: resolve hook path cleanly via git rev-parse
-        proc = run_git(vault_root, ["rev-parse", "--git-path", "hooks/pre-commit"])
+        proc = run_git(resolved_root, ["rev-parse", "--git-path", "hooks/pre-commit"])
         if proc.returncode != 0 or not proc.stdout.strip():
             return None
         raw_hook = Path(proc.stdout.strip())
-        hook_path = raw_hook if raw_hook.is_absolute() else (vault_root / raw_hook)
+        hook_path = raw_hook if raw_hook.is_absolute() else (resolved_root / raw_hook)
 
     if os.path.lexists(hook_path.parent) and is_symlink_or_junction(hook_path.parent):
         raise VaultError(f"Refusing to install git hook through symlinked hooks dir: {hook_path.parent}")
     if os.path.lexists(hook_path) and is_symlink_or_junction(hook_path):
         raise VaultError(f"Refusing to overwrite symlinked git pre-commit hook: {hook_path}")
 
-    write_text_atomic(hook_path, render_pre_commit_hook(sys.executable), prefix=".sb-hook.")
-    if os.name != "nt":
-        os.chmod(hook_path, hook_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP)
+    write_text_atomic(
+        hook_path,
+        render_pre_commit_hook(sys.executable),
+        prefix=".sb-hook.",
+        executable=True,
+    )
     return hook_path
 
 
@@ -364,7 +374,7 @@ def init_vault(
                     if commit_proc.returncode == 0:
                         initial_commit_created = True
                     else:
-                        run_git(root, ["reset", "-q", "--", *created])
+                        _unstage_files(root, created)
                         warnings.append(
                             _format_initial_commit_warning(commit_proc.stderr, commit_proc.stdout)
                         )
@@ -435,7 +445,7 @@ def write_vault_files(
 
     def _rollback_write() -> None:
         if staged:
-            run_git(resolved_root, ["reset", "-q", "--", *rel_paths])
+            _unstage_files(resolved_root, rel_paths)
         for target, prev in prior_bytes.items():
             if prev is None:
                 target.unlink(missing_ok=True)

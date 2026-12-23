@@ -13,7 +13,12 @@ from typing import Any, Protocol
 
 from second_brain.errors import SecondBrainError
 from second_brain.fs import write_text_atomic
-from second_brain.paths import is_symlink_or_junction
+from second_brain.paths import (
+    PathContainmentError,
+    assert_no_symlink_ancestors,
+    is_symlink_or_junction,
+    reject_unsafe_raw_path,
+)
 from second_brain.security import loads_json_safe
 
 __all__ = [
@@ -83,7 +88,7 @@ class ClientStatus:
 
 
 class ClientAdapter(Protocol):
-    """Unified seam implemented by each concrete client adapter (`agy`, `claude`, `codex`, `gemini`)."""
+    """Unified seam implemented by each Client Adapter (`agy`, `claude`, `codex`, `gemini`, `miniagent`)."""
 
     @property
     def name(self) -> str: ...
@@ -128,31 +133,14 @@ def resolve_file_target(
     return candidate
 
 
-def _parent_chain_has_symlink(target: Path, *, stop_at: Path | None = None) -> Path | None:
-    """Return the first symlinked/junctioned parent directory of *target*, walking from *stop_at*."""
-    anchor = stop_at if stop_at is not None else resolve_home()
-    try:
-        rel_parts = target.relative_to(anchor).parts
-    except ValueError:
-        rel_parts = ()
-
-    if rel_parts:
-        cur = anchor
-        for part in rel_parts[:-1]:
-            cur = cur / part
-            if os.path.lexists(cur) and is_symlink_or_junction(cur):
-                return cur
-        return None
-
-    # Target sits outside `anchor` (e.g., custom --target-dir): inspect up to 4 non-root parents
-    cur = target.parent
-    for _ in range(4):
-        if cur == cur.parent:
-            break
-        if os.path.lexists(cur) and is_symlink_or_junction(cur):
-            return cur
-        cur = cur.parent
-    return None
+def _check_parent_chain(target: Path, *, label: str, stop_at: Path | None = None) -> None:
+    reject_unsafe_raw_path(os.fspath(target))
+    assert_no_symlink_ancestors(
+        target,
+        stop_at=stop_at,
+        check_target=False,
+        label=f"{label} parent directory",
+    )
 
 
 def assert_no_symlink_target(
@@ -163,9 +151,7 @@ def assert_no_symlink_target(
     stop_at: Path | None = None,
 ) -> None:
     """Reject symlinked/junctioned targets and intermediate symlinked parent directories."""
-    bad_parent = _parent_chain_has_symlink(target, stop_at=stop_at)
-    if bad_parent is not None:
-        raise SecondBrainError(f"{label} parent directory must not be a symlink: {bad_parent}")
+    _check_parent_chain(target, label=label, stop_at=stop_at)
 
     if os.path.lexists(target):
         if is_symlink_or_junction(target):
@@ -193,7 +179,9 @@ def is_command_on_path(command: str) -> bool:
 
 def read_safe_file_bytes(target: Path, *, stop_at: Path | None = None) -> bytes | None:
     """Return raw bytes of *target* ONLY if it is a symlink-safe regular file, else ``None``."""
-    if _parent_chain_has_symlink(target, stop_at=stop_at) is not None:
+    try:
+        _check_parent_chain(target, label="Client config", stop_at=stop_at)
+    except PathContainmentError:
         return None
     if is_symlink_or_junction(target) or not target.is_file():
         return None
@@ -255,7 +243,7 @@ def inspect_mcp_server_json(
         return ClientStatus(client=client, installed=False, destination=target)
 
     servers = data.get("mcpServers")
-    has_mcp = isinstance(servers, dict) and server_name in servers
+    has_mcp = isinstance(servers, dict) and isinstance(servers.get(server_name), dict)
     if inspect_extra is not None:
         extra_ok, extra_details = inspect_extra(data)
         details: dict[str, Any] = {"mcp": has_mcp, **extra_details}

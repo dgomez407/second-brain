@@ -3,6 +3,14 @@
 All notable changes to Second Brain v2 are documented here.
 For historical v1 releases prior to the v2 architecture rewrite, see the Git history on `main`.
 
+## [2.1.3] - 2026-12-23
+
+### Fixed
+
+- **Portable `sb.pyz` Shims, Verification, & Stop-Hook Worker (`packaging.py`, `hooks.py`):** Fixed `sb.cmd` exit-code propagation under `DisableDelayedExpansion` and custom `.pyz` fallback filenames; hardened `verify_pyz` with duplicate-member, traversal, size-cap, and UTF-8 checks plus directory-path parity with `build_pyz`; updated the detached `Stop` capture worker to spawn cleanly from `zipimport` zipapp archives.
+- **Core Storage, Containment, & Shell Guards (`fs.py`, `paths.py`, `db.py`, `git_context.py`, `vault.py`, `templates.py`, `hooks.py`, `indexer.py`):** Applied executable file permissions atomically in `fs.py` before `os.replace`; unified OS-root-safe symlink ancestor validation in `paths.py`; wrapped SQLite failures in `VaultDatabaseError(SecondBrainError)`; degraded gracefully when `git` is absent (`returncode=127`); fixed unborn-HEAD unstaging after failed initial `sb init` commits; closed non-UTF-8 secret-scan bypasses in generated pre-commit hooks and sibling-relative/escaped-Windows-backslash/Windows-Python shell-guard gaps; moved `VaultIndex.sync` disk reads and Markdown parsing outside `BEGIN IMMEDIATE`.
+- **Client Adapters, Hermetic Doctor, & CLI Seams (`clients/`, `doctor.py`, `cli.py`, `consolidate.py`, `workspace.py`):** Unified Antigravity (`agy`) and `miniagent` behind shared `PluginBundleAdapter` with pre-write symlink validation and derived hook-event invariants; required dict MCP server entries during `inspect()`; added fail-closed hermetic `DoctorContext` and Command-as-Data CLI dispatch with centralized `--days` and search argument validation; updated [CONTEXT.md](CONTEXT.md) to include `miniagent`.
+
 ## [2.1.2] - 2026-12-22
 
 ### Added

@@ -15,6 +15,7 @@ def write_bytes_atomic(
     *,
     prefix: str = ".sb.",
     private: bool = False,
+    executable: bool = False,
 ) -> None:
     """Atomically write raw *data* bytes to *target* via temp file, fsync, and ``os.replace``."""
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -25,8 +26,13 @@ def write_bytes_atomic(
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        if private and os.name != "nt":
-            os.chmod(tmp_path, 0o600)
+        if os.name != "nt":
+            if private and executable:
+                os.chmod(tmp_path, 0o700)
+            elif private:
+                os.chmod(tmp_path, 0o600)
+            elif executable:
+                os.chmod(tmp_path, 0o755)
         os.replace(tmp_path, target)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -39,6 +45,13 @@ def write_text_atomic(
     *,
     prefix: str = ".sb.",
     private: bool = False,
+    executable: bool = False,
 ) -> None:
     """Atomically write UTF-8 *content* to *target* via temp file, fsync, and ``os.replace``."""
-    write_bytes_atomic(target, content.encode("utf-8"), prefix=prefix, private=private)
+    write_bytes_atomic(
+        target,
+        content.encode("utf-8"),
+        prefix=prefix,
+        private=private,
+        executable=executable,
+    )

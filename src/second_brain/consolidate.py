@@ -8,9 +8,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from second_brain.episodic import EpisodicEntry, list_recent_episodic
-from second_brain.git_context import check_paths_staleness, recent_commits_since
+from second_brain.errors import UsageError
+from second_brain.git_context import StalenessStatus, check_paths_staleness, recent_commits_since
 from second_brain.indexer import VaultIndex
-from second_brain.paths import assert_vault_dir_safe, find_git_root
+from second_brain.paths import assert_vault_dir_safe
 
 if TYPE_CHECKING:
     from second_brain.workspace import ResolvedTarget
@@ -19,7 +20,15 @@ __all__ = [
     "ConsolidationDigest",
     "StaleNoteItem",
     "build_consolidation_digest_for_target",
+    "validate_consolidation_days",
 ]
+
+
+def validate_consolidation_days(days: int) -> int:
+    """Validate the consolidation lookback window (`1 <= days <= 365`) in one place."""
+    if isinstance(days, bool) or not (1 <= days <= 365):
+        raise UsageError("--days must be between 1 and 365.")
+    return days
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,29 +140,22 @@ class ConsolidationDigest:
 
 def _find_stale_notes(
     index: VaultIndex,
-    workspace_root: Path | None,
     *,
-    repo_root: Path | None = None,
-    repo_alias: str | None = None,
+    repo_root: Path | None,
+    repo_alias: str | None,
 ) -> tuple[StaleNoteItem, ...]:
-    resolved_repo = repo_root
-    if resolved_repo is None:
-        if workspace_root is None:
-            return ()
-        git_info = find_git_root(workspace_root)
-        if git_info is None:
-            return ()
-        resolved_repo = git_info[0]
-    effective_alias = repo_alias or resolved_repo.name
+    if repo_root is None:
+        return ()
+    effective_alias = repo_alias or repo_root.name
 
     stale: list[StaleNoteItem] = []
     for doc in index.list_path_anchored(repo_alias=effective_alias, sync=True):
         report = check_paths_staleness(
-            resolved_repo,
+            repo_root,
             verified_commit=doc.commit_sha,
             patterns=doc.paths,
         )
-        if report.status == "stale":
+        if report.status == StalenessStatus.STALE:
             stale.append(
                 StaleNoteItem(
                     rel_path=doc.rel_path,
@@ -177,6 +179,7 @@ def _build_consolidation_digest(
     now: datetime | None = None,
 ) -> ConsolidationDigest:
     """Build a deterministic read-only consolidation digest for human/skill promotion review."""
+    validate_consolidation_days(days)
     resolved_vault = assert_vault_dir_safe(vault_root)
     resolved_ws = workspace_root.resolve() if workspace_root is not None else None
     ws_filter = str(resolved_ws) if resolved_ws is not None else None
@@ -204,7 +207,6 @@ def _build_consolidation_digest(
         inbox_notes=index.list_inbox(),
         stale_notes=_find_stale_notes(
             index,
-            resolved_ws,
             repo_root=repo_root,
             repo_alias=repo_alias,
         ),

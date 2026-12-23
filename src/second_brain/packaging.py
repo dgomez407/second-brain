@@ -3,28 +3,36 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Callable
 from dataclasses import dataclass
 import hashlib
 import io
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
-import stat
 import sys
 import time
 from typing import Any
 import zipfile
+import zipimport
 
 import second_brain
 from second_brain.errors import SecondBrainError
 from second_brain.fs import write_bytes_atomic
-from second_brain.paths import is_symlink_or_junction
+from second_brain.paths import (
+    PathContainmentError,
+    assert_no_symlink_ancestors,
+    is_symlink_or_junction,
+    reject_unsafe_raw_path,
+)
+from second_brain.templates import escape_posix_double_quoted
 
 __all__ = [
     "DEFAULT_ZIP_EPOCH",
     "PackagingError",
     "PortableBundleReport",
     "PortableBundleVerification",
+    "REQUIRED_CORE_MODULES",
     "build_pyz",
     "render_cmd_shim",
     "render_posix_shim",
@@ -34,20 +42,27 @@ __all__ = [
 
 DEFAULT_ZIP_EPOCH = 315532800  # 1980-01-01T00:00:00Z (ZIP DOS epoch lower bound)
 _MAX_ZIP_EPOCH = 4354819199  # 2107-12-31T23:59:59Z (ZIP DOS epoch upper bound)
+_MAX_ARCHIVE_BYTES = 16 * 1024 * 1024
+_MAX_MEMBER_BYTES = 2 * 1024 * 1024
 _MAX_CHECKSUMS_BYTES = 65536
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-_SHA384_HEX_RE = re.compile(r"^[0-9a-f]{96}$")
 _PS1_SINGLE_QUOTE_CHARS: tuple[str, ...] = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
+
+# Single canonical core module list shared by `packaging.py` and `doctor.py`
+REQUIRED_CORE_MODULES: tuple[str, ...] = (
+    "second_brain.cli",
+    "second_brain.doctor",
+    "second_brain.hooks",
+    "second_brain.mcp_server",
+    "second_brain.packaging",
+    "second_brain.templates",
+    "second_brain.vault",
+    "second_brain.workspace",
+)
 
 _REQUIRED_ARCHIVE_MODULES: tuple[str, ...] = (
     "__main__.py",
     "second_brain/__init__.py",
-    "second_brain/cli.py",
-    "second_brain/doctor.py",
-    "second_brain/mcp_server.py",
-    "second_brain/templates.py",
-    "second_brain/vault.py",
-    "second_brain/workspace.py",
+    *(f"{mod.replace('.', '/')}.py" for mod in REQUIRED_CORE_MODULES),
 )
 
 _PYZ_MAIN_SOURCE = (
@@ -61,6 +76,40 @@ _PYZ_MAIN_SOURCE = (
 
 class PackagingError(SecondBrainError):
     """Raised when building or verifying a portable `.pyz` bundle fails."""
+
+
+@dataclass(frozen=True, slots=True)
+class _ChecksumSpec:
+    algorithm: str
+    filename: str
+    label: str
+    hex_re: re.Pattern[str]
+    temp_prefix: str
+
+
+_CHECKSUM_SPECS: tuple[_ChecksumSpec, ...] = (
+    _ChecksumSpec(
+        algorithm="sha256",
+        filename="SHA256SUMS.txt",
+        label="SHA-256",
+        hex_re=re.compile(r"^[0-9a-f]{64}$"),
+        temp_prefix=".sb-sha256.",
+    ),
+    _ChecksumSpec(
+        algorithm="sha384",
+        filename="SHA384SUMS.txt",
+        label="SHA-384",
+        hex_re=re.compile(r"^[0-9a-f]{96}$"),
+        temp_prefix=".sb-sha384.",
+    ),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _ShimSpec:
+    filename: str
+    renderer: Callable[[Path, str | Path], str]
+    executable: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,18 +168,12 @@ class PortableBundleVerification:
         }
 
 
-def _assert_no_link_components(path: Path, label: str) -> None:
-    cand = path.expanduser()
-    if not cand.is_absolute():
-        cand = Path.cwd() / cand
-    cur = cand
-    while True:
-        if os.path.lexists(cur) and is_symlink_or_junction(cur):
-            raise PackagingError(f"{label} must not traverse a symlink or junction: {cur}")
-        parent = cur.parent
-        if parent == cur:
-            break
-        cur = parent
+def _assert_safe_packaging_path(path: Path, label: str, *, stop_at: Path | None = None) -> None:
+    try:
+        reject_unsafe_raw_path(os.fspath(path))
+        assert_no_symlink_ancestors(path, stop_at=stop_at, check_target=True, label=label)
+    except PathContainmentError as exc:
+        raise PackagingError(str(exc)) from exc
 
 
 def _resolve_source_date_epoch(explicit_epoch: int | None = None) -> int:
@@ -158,35 +201,30 @@ def _collect_package_entries(source_root: Path | None = None) -> list[tuple[str,
     """Collect normalized UTF-8 LF `(archive_rel_posix, bytes)` pairs for `second_brain`."""
     entries: dict[str, bytes] = {"__main__.py": _PYZ_MAIN_SOURCE.encode("utf-8")}
 
-    candidates: list[Path] = []
     if source_root is not None:
+        _assert_safe_packaging_path(source_root, "Source root")
         resolved = source_root.expanduser().resolve()
-        candidates.extend([resolved / "src" / "second_brain", resolved / "second_brain"])
+        candidates = [resolved / "src" / "second_brain", resolved / "second_brain"]
+        pkg_dir = next((c for c in candidates if c.is_dir() and not is_symlink_or_junction(c)), None)
+        if pkg_dir is None:
+            raise PackagingError(f"Unable to locate second_brain package sources under {source_root}")
+        _read_dir_entries(pkg_dir, entries)
     else:
-        pkg_file = getattr(second_brain, "__file__", None)
-        if isinstance(pkg_file, str) and pkg_file:
-            candidates.append(Path(pkg_file).resolve().parent)
-
-    pkg_dir = next((c for c in candidates if c.is_dir() and not is_symlink_or_junction(c)), None)
-    if pkg_dir is not None:
-        pkg_parent = pkg_dir.parent
-        for py_file in sorted(pkg_dir.rglob("*.py"), key=lambda p: p.relative_to(pkg_parent).as_posix()):
-            if "__pycache__" in py_file.parts or is_symlink_or_junction(py_file) or not py_file.is_file():
-                continue
-            rel = py_file.relative_to(pkg_parent).as_posix()
-            raw = py_file.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-            entries[rel] = raw
-    else:
-        # Support rebuilding from an already-packaged .pyz archive
-        pkg_file = getattr(second_brain, "__file__", None)
-        archive_cand = Path(pkg_file).resolve().parents[1] if isinstance(pkg_file, str) and pkg_file else None
-        if archive_cand is not None and archive_cand.is_file() and zipfile.is_zipfile(archive_cand):
-            with zipfile.ZipFile(archive_cand, "r") as zf:
+        loader = getattr(second_brain, "__loader__", None)
+        if isinstance(loader, zipimport.zipimporter):
+            archive_path = Path(loader.archive)
+            if not archive_path.is_file() or not zipfile.is_zipfile(archive_path):
+                raise PackagingError(f"Unable to read running zipapp archive: {archive_path}")
+            with zipfile.ZipFile(archive_path, "r") as zf:
                 for member in sorted(zf.namelist()):
                     if member.startswith("second_brain/") and member.endswith(".py"):
                         entries[member] = zf.read(member).replace(b"\r\n", b"\n").replace(b"\r", b"\n")
         else:
-            raise PackagingError(f"Unable to locate second_brain package sources under {source_root or Path.cwd()}")
+            pkg_file = getattr(second_brain, "__file__", None)
+            pkg_dir = Path(pkg_file).resolve().parent if isinstance(pkg_file, str) and pkg_file else None
+            if pkg_dir is None or not pkg_dir.is_dir() or is_symlink_or_junction(pkg_dir):
+                raise PackagingError(f"Unable to locate second_brain package sources under {Path.cwd()}")
+            _read_dir_entries(pkg_dir, entries)
 
     missing = [req for req in _REQUIRED_ARCHIVE_MODULES if req not in entries]
     if missing:
@@ -195,10 +233,14 @@ def _collect_package_entries(source_root: Path | None = None) -> list[tuple[str,
     return sorted(entries.items(), key=lambda item: item[0])
 
 
-def _escape_bash_double_quoted(value: str) -> str:
-    if any(ch in value for ch in ("\n", "\r", "\x00")):
-        raise PackagingError("Launcher shim paths cannot contain newline or NUL characters.")
-    return value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+def _read_dir_entries(pkg_dir: Path, entries: dict[str, bytes]) -> None:
+    pkg_parent = pkg_dir.parent
+    for py_file in sorted(pkg_dir.rglob("*.py"), key=lambda p: p.relative_to(pkg_parent).as_posix()):
+        if "__pycache__" in py_file.parts or is_symlink_or_junction(py_file) or not py_file.is_file():
+            continue
+        rel = py_file.relative_to(pkg_parent).as_posix()
+        raw = py_file.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        entries[rel] = raw
 
 
 def _escape_cmd_quoted(value: str) -> str:
@@ -219,8 +261,14 @@ def _escape_ps1_single_quoted(value: str) -> str:
 
 def render_posix_shim(pyz_path: Path, python_executable: str | Path) -> str:
     """Render a POSIX/Git Bash launcher shim for `sb.pyz` with portable Python 3 fallback."""
-    pyz_str = _escape_bash_double_quoted(pyz_path.resolve().as_posix())
-    py_str = _escape_bash_double_quoted(Path(python_executable).resolve().as_posix())
+    try:
+        pyz_str = escape_posix_double_quoted(pyz_path.resolve().as_posix(), label="Launcher shim path")
+        py_str = escape_posix_double_quoted(
+            Path(python_executable).resolve().as_posix(),
+            label="Launcher shim Python path",
+        )
+    except SecondBrainError as exc:
+        raise PackagingError(str(exc)) from exc
     return (
         "#!/usr/bin/env sh\n"
         "set -eu\n"
@@ -245,7 +293,7 @@ def render_posix_shim(pyz_path: Path, python_executable: str | Path) -> str:
 
 
 def render_cmd_shim(pyz_path: Path, python_executable: str | Path) -> str:
-    """Render a Windows CMD launcher shim (`sb.cmd`) for `sb.pyz`."""
+    """Render a Windows CMD launcher shim (`sb.cmd`) preserving exit codes under DisableDelayedExpansion."""
     win_pyz = _escape_cmd_quoted(str(pyz_path.resolve()))
     win_py = _escape_cmd_quoted(str(Path(python_executable).resolve()))
     return (
@@ -253,12 +301,16 @@ def render_cmd_shim(pyz_path: Path, python_executable: str | Path) -> str:
         "setlocal DisableDelayedExpansion\r\n"
         'if not defined PYTHONUTF8 set "PYTHONUTF8=1"\r\n'
         'if not defined PYTHONIOENCODING set "PYTHONIOENCODING=utf-8:replace"\r\n'
-        f'if exist "{win_py}" (\r\n'
-        f'  "{win_py}" "{win_pyz}" %*\r\n'
-        "  exit /b %ERRORLEVEL%\r\n"
-        ")\r\n"
-        'where py >nul 2>nul && (py -3.14 "%~dp0sb.pyz" %* & exit /b %ERRORLEVEL%)\r\n'
+        f'if exist "{win_py}" goto :sb_run_baked\r\n'
+        "where py >nul 2>nul\r\n"
+        "if not errorlevel 1 goto :sb_run_py\r\n"
         f'python "{win_pyz}" %*\r\n'
+        "exit /b %ERRORLEVEL%\r\n"
+        ":sb_run_baked\r\n"
+        f'"{win_py}" "{win_pyz}" %*\r\n'
+        "exit /b %ERRORLEVEL%\r\n"
+        ":sb_run_py\r\n"
+        f'py -3.14 "{win_pyz}" %*\r\n'
         "exit /b %ERRORLEVEL%\r\n"
     )
 
@@ -285,33 +337,36 @@ def render_ps1_shim(pyz_path: Path, python_executable: str | Path) -> str:
     )
 
 
+_SHIM_SPECS: tuple[_ShimSpec, ...] = (
+    _ShimSpec(filename="sb", renderer=render_posix_shim, executable=True),
+    _ShimSpec(filename="sb.cmd", renderer=render_cmd_shim, executable=False),
+    _ShimSpec(filename="sb.ps1", renderer=render_ps1_shim, executable=False),
+)
+
+
 def _write_shims(target_dir: Path, pyz_path: Path, python_executable: str | Path) -> tuple[str, ...]:
-    _assert_no_link_components(target_dir, "Shim directory")
-    posix_shim = target_dir / "sb"
-    cmd_shim = target_dir / "sb.cmd"
-    ps1_shim = target_dir / "sb.ps1"
-    for shim in (posix_shim, cmd_shim, ps1_shim):
-        if os.path.lexists(shim) and is_symlink_or_junction(shim):
-            raise PackagingError(f"Refusing to overwrite symlinked launcher shim: {shim}")
-
-    write_bytes_atomic(posix_shim, render_posix_shim(pyz_path, python_executable).encode("utf-8"), prefix=".sb-shim.")
-    if os.name != "nt":
-        os.chmod(posix_shim, posix_shim.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    write_bytes_atomic(cmd_shim, render_cmd_shim(pyz_path, python_executable).encode("utf-8"), prefix=".sb-shim.")
-    write_bytes_atomic(ps1_shim, render_ps1_shim(pyz_path, python_executable).encode("utf-8"), prefix=".sb-shim.")
-    return (str(posix_shim), str(cmd_shim), str(ps1_shim))
+    _assert_safe_packaging_path(target_dir, "Shim directory")
+    written: list[str] = []
+    for spec in _SHIM_SPECS:
+        shim_path = target_dir / spec.filename
+        _assert_safe_packaging_path(shim_path, "Launcher shim", stop_at=target_dir)
+        rendered = spec.renderer(pyz_path, python_executable).encode("utf-8")
+        write_bytes_atomic(shim_path, rendered, prefix=".sb-shim.", executable=spec.executable)
+        written.append(str(shim_path))
+    return tuple(written)
 
 
-def _resolve_output_pyz_path(output_path: Path | None) -> Path:
-    if output_path is None:
+def _resolve_pyz_path(path: Path | None, *, label: str) -> Path:
+    if path is None:
         cand = Path.cwd() / "dist" / "sb.pyz"
     else:
-        cand = output_path.expanduser()
+        _assert_safe_packaging_path(path, label)
+        cand = path.expanduser()
         if not cand.is_absolute():
             cand = Path.cwd() / cand
-        if cand.is_dir() or str(output_path).endswith(("/", "\\")):
+        if cand.is_dir() or str(path).endswith(("/", "\\")):
             cand = cand / "sb.pyz"
-    _assert_no_link_components(cand, "Portable bundle output path")
+    _assert_safe_packaging_path(cand, label)
     return cand.parent.resolve() / cand.name
 
 
@@ -324,7 +379,7 @@ def build_pyz(
     python_executable: str | Path | None = None,
 ) -> PortableBundleReport:
     """Build a byte-reproducible `sb.pyz` zipapp plus `SHA256SUMS.txt` and `SHA384SUMS.txt`."""
-    pyz_path = _resolve_output_pyz_path(output_path)
+    pyz_path = _resolve_pyz_path(output_path, label="Portable bundle output path")
     epoch = _resolve_source_date_epoch(source_date_epoch)
     entries = _collect_package_entries(source_root=source_root)
 
@@ -341,19 +396,21 @@ def build_pyz(
             zf.writestr(info, payload, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
 
     raw_bytes = buf.getvalue()
-    sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
-    sha384_hex = hashlib.sha384(raw_bytes).hexdigest()
+    write_bytes_atomic(pyz_path, raw_bytes, prefix=".sb-pyz.", executable=True)
 
-    write_bytes_atomic(pyz_path, raw_bytes, prefix=".sb-pyz.")
-    if os.name != "nt":
-        os.chmod(pyz_path, pyz_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-
-    sha256_path = pyz_path.parent / "SHA256SUMS.txt"
-    sha384_path = pyz_path.parent / "SHA384SUMS.txt"
-    _assert_no_link_components(sha256_path, "SHA256SUMS output path")
-    _assert_no_link_components(sha384_path, "SHA384SUMS output path")
-    write_bytes_atomic(sha256_path, f"{sha256_hex}  {pyz_path.name}\n".encode(), prefix=".sb-sha256.")
-    write_bytes_atomic(sha384_path, f"{sha384_hex}  {pyz_path.name}\n".encode(), prefix=".sb-sha384.")
+    digests: dict[str, str] = {}
+    sum_paths: dict[str, str] = {}
+    for spec in _CHECKSUM_SPECS:
+        digest_hex = hashlib.new(spec.algorithm, raw_bytes).hexdigest()
+        sums_path = pyz_path.parent / spec.filename
+        _assert_safe_packaging_path(sums_path, f"{spec.label} checksums output path", stop_at=pyz_path.parent)
+        write_bytes_atomic(
+            sums_path,
+            f"{digest_hex}  {pyz_path.name}\n".encode(),
+            prefix=spec.temp_prefix,
+        )
+        digests[spec.algorithm] = digest_hex
+        sum_paths[spec.algorithm] = str(sums_path)
 
     shims: tuple[str, ...] = ()
     if write_shims:
@@ -362,10 +419,10 @@ def build_pyz(
 
     return PortableBundleReport(
         bundle=str(pyz_path),
-        checksums_sha256=str(sha256_path),
-        checksums_sha384=str(sha384_path),
-        sha256=sha256_hex,
-        sha384=sha384_hex,
+        checksums_sha256=sum_paths["sha256"],
+        checksums_sha384=sum_paths["sha384"],
+        sha256=digests["sha256"],
+        sha384=digests["sha384"],
         size_bytes=len(raw_bytes),
         module_count=len(entries),
         source_date_epoch=epoch,
@@ -373,14 +430,17 @@ def build_pyz(
     )
 
 
-def _read_checksum_entry(sums_path: Path, target_name: str, *, pattern: re.Pattern[str], label: str) -> str:
-    _assert_no_link_components(sums_path, f"{label} checksums file")
+def _read_checksum_entry(sums_path: Path, target_name: str, *, spec: _ChecksumSpec) -> str:
+    _assert_safe_packaging_path(sums_path, f"{spec.label} checksums file", stop_at=sums_path.parent)
     if not sums_path.is_file():
-        raise PackagingError(f"Missing {label} checksums file: {sums_path}")
+        raise PackagingError(f"Missing {spec.label} checksums file: {sums_path}")
     raw = sums_path.read_bytes()
     if len(raw) > _MAX_CHECKSUMS_BYTES:
-        raise PackagingError(f"{label} checksums file exceeds {_MAX_CHECKSUMS_BYTES} bytes: {sums_path}")
-    text = raw.decode("utf-8")
+        raise PackagingError(f"{spec.label} checksums file exceeds {_MAX_CHECKSUMS_BYTES} bytes: {sums_path}")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PackagingError(f"{spec.label} checksums file is not valid UTF-8 ({sums_path}): {exc}") from None
     matches: list[str] = []
     for line in text.splitlines():
         stripped = line.strip()
@@ -391,43 +451,90 @@ def _read_checksum_entry(sums_path: Path, target_name: str, *, pattern: re.Patte
             continue
         digest_tok, name_tok = parts[0].lower(), parts[1].lstrip("* ").strip()
         if name_tok == target_name:
-            if not pattern.fullmatch(digest_tok):
-                raise PackagingError(f"Invalid {label} digest format for {target_name} in {sums_path}")
+            if not spec.hex_re.fullmatch(digest_tok):
+                raise PackagingError(f"Invalid {spec.label} digest format for {target_name} in {sums_path}")
             matches.append(digest_tok)
     if not matches:
-        raise PackagingError(f"No {label} entry for {target_name!r} in {sums_path}")
+        raise PackagingError(f"No {spec.label} entry for {target_name!r} in {sums_path}")
     if len(matches) > 1:
-        raise PackagingError(f"Duplicate {label} entries for {target_name!r} in {sums_path}")
+        raise PackagingError(f"Duplicate {spec.label} entries for {target_name!r} in {sums_path}")
     return matches[0]
 
 
+def _validate_archive_member_name(name: str, resolved: Path) -> None:
+    if not name or "\\" in name or name.startswith("/"):
+        raise PackagingError(f"Unsafe ZIP member path in {resolved}: {name!r}")
+    parts = PurePosixPath(name).parts
+    if ".." in parts:
+        raise PackagingError(f"ZIP path traversal member blocked in {resolved}: {name!r}")
+    if name != "__main__.py" and not (name.startswith("second_brain/") and name.endswith(".py")):
+        raise PackagingError(f"Unexpected member outside second_brain/ in {resolved}: {name!r}")
+
+
 def verify_pyz(
-    pyz_path: Path,
+    pyz_path: Path | None = None,
     *,
     require_checksums: bool = True,
 ) -> PortableBundleVerification:
-    """Verify a `.pyz` archive's zip integrity, Python AST syntax, required modules, and checksums."""
-    _assert_no_link_components(pyz_path, "Portable bundle path")
-    resolved = pyz_path.expanduser().resolve()
+    """Verify a `.pyz` archive's zip safety, Python AST syntax, required modules, and checksums."""
+    resolved = _resolve_pyz_path(pyz_path, label="Portable bundle path")
     if not resolved.is_file():
         raise PackagingError(f"Portable bundle does not exist: {resolved}")
 
+    file_size = resolved.stat().st_size
+    if file_size > _MAX_ARCHIVE_BYTES:
+        raise PackagingError(
+            f"Portable bundle exceeds {_MAX_ARCHIVE_BYTES} byte limit ({file_size} bytes): {resolved}"
+        )
+
     raw_bytes = resolved.read_bytes()
-    sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
-    sha384_hex = hashlib.sha384(raw_bytes).hexdigest()
+    actual_digests = {
+        spec.algorithm: hashlib.new(spec.algorithm, raw_bytes).hexdigest() for spec in _CHECKSUM_SPECS
+    }
 
     try:
         with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
             bad_member = zf.testzip()
             if bad_member is not None:
                 raise PackagingError(f"Corrupt ZIP entry in {resolved}: {bad_member}")
-            names = set(zf.namelist())
-            missing = [req for req in _REQUIRED_ARCHIVE_MODULES if req not in names]
+
+            infos = zf.infolist()
+            seen_names: set[str] = set()
+            total_uncompressed = 0
+            for info in infos:
+                name = info.filename
+                _validate_archive_member_name(name, resolved)
+                if name in seen_names:
+                    raise PackagingError(f"Duplicate ZIP member blocked in {resolved}: {name!r}")
+                seen_names.add(name)
+                if info.file_size > _MAX_MEMBER_BYTES:
+                    raise PackagingError(
+                        f"ZIP member exceeds {_MAX_MEMBER_BYTES} bytes in {resolved}: {name}"
+                    )
+                total_uncompressed += info.file_size
+                if total_uncompressed > _MAX_ARCHIVE_BYTES:
+                    raise PackagingError(
+                        f"Total uncompressed ZIP size exceeds {_MAX_ARCHIVE_BYTES} bytes in {resolved}"
+                    )
+
+            missing = [req for req in _REQUIRED_ARCHIVE_MODULES if req not in seen_names]
             if missing:
                 raise PackagingError(f"Incomplete .pyz archive {resolved}; missing: {', '.join(missing)}")
-            py_members = sorted(name for name in names if name.endswith(".py"))
+
+            py_members = sorted(name for name in seen_names if name.endswith(".py"))
             for member in py_members:
-                source = zf.read(member).decode("utf-8")
+                with zf.open(member, "r") as handle:
+                    member_bytes = handle.read(_MAX_MEMBER_BYTES + 1)
+                if len(member_bytes) > _MAX_MEMBER_BYTES:
+                    raise PackagingError(
+                        f"Decompressed ZIP member exceeds {_MAX_MEMBER_BYTES} bytes in {resolved}: {member}"
+                    )
+                try:
+                    source = member_bytes.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise PackagingError(
+                        f"Non-UTF-8 Python member in {resolved}:{member}: {exc}"
+                    ) from None
                 try:
                     ast.parse(source, filename=member)
                 except SyntaxError as exc:
@@ -435,34 +542,27 @@ def verify_pyz(
     except zipfile.BadZipFile as exc:
         raise PackagingError(f"Invalid ZIP/zipapp archive {resolved}: {exc}") from None
 
-    sha256_path = resolved.parent / "SHA256SUMS.txt"
-    sha384_path = resolved.parent / "SHA384SUMS.txt"
-
-    sha256_ok = False
-    if sha256_path.is_file() or require_checksums:
-        expected_256 = _read_checksum_entry(sha256_path, resolved.name, pattern=_SHA256_HEX_RE, label="SHA-256")
-        if expected_256 != sha256_hex:
-            raise PackagingError(
-                f"SHA-256 mismatch for {resolved.name}: expected {expected_256}, actual {sha256_hex}"
-            )
-        sha256_ok = True
-
-    sha384_ok = False
-    if sha384_path.is_file() or require_checksums:
-        expected_384 = _read_checksum_entry(sha384_path, resolved.name, pattern=_SHA384_HEX_RE, label="SHA-384")
-        if expected_384 != sha384_hex:
-            raise PackagingError(
-                f"SHA-384 mismatch for {resolved.name}: expected {expected_384}, actual {sha384_hex}"
-            )
-        sha384_ok = True
+    checksum_ok: dict[str, bool] = {}
+    for spec in _CHECKSUM_SPECS:
+        sums_path = resolved.parent / spec.filename
+        if sums_path.is_file() or require_checksums:
+            expected = _read_checksum_entry(sums_path, resolved.name, spec=spec)
+            actual = actual_digests[spec.algorithm]
+            if expected != actual:
+                raise PackagingError(
+                    f"{spec.label} mismatch for {resolved.name}: expected {expected}, actual {actual}"
+                )
+            checksum_ok[spec.algorithm] = True
+        else:
+            checksum_ok[spec.algorithm] = False
 
     return PortableBundleVerification(
         bundle=str(resolved),
-        sha256=sha256_hex,
-        sha384=sha384_hex,
+        sha256=actual_digests["sha256"],
+        sha384=actual_digests["sha384"],
         size_bytes=len(raw_bytes),
         module_count=len(py_members),
-        checksums_sha256_ok=sha256_ok,
-        checksums_sha384_ok=sha384_ok,
+        checksums_sha256_ok=checksum_ok["sha256"],
+        checksums_sha384_ok=checksum_ok["sha384"],
         verified=True,
     )

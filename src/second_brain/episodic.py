@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 import json
+import os
 from pathlib import Path
 import re
-from typing import Any, Literal
+from typing import Any
 
 from second_brain.db import decode_json_str_tuple, open_vault_db
 from second_brain.errors import SecondBrainError, UsageError
@@ -30,7 +32,10 @@ __all__ = [
     "prune_expired_episodic",
 ]
 
-EpisodicKind = Literal["file_edit", "command", "note_cue"]
+class EpisodicKind(StrEnum):
+    FILE_EDIT = "file_edit"
+    COMMAND = "command"
+    NOTE_CUE = "note_cue"
 
 _MAX_READ_CHUNK_BYTES = 2 * 1024 * 1024
 _MAX_LINE_BYTES = 256 * 1024
@@ -203,25 +208,24 @@ def _extract_breadcrumbs_from_lines(
         extra = f" (+{len(edited_files) - 8} more)" if len(edited_files) > 8 else ""
         entries.append(
             (
-                "file_edit",
+                EpisodicKind.FILE_EDIT,
                 f"Edited {len(edited_files)} file(s): {sample}{extra}"[:_MAX_SUMMARY_CHARS],
                 tuple(edited_files[:30]),
             )
         )
     for cmd in commands[:10]:
-        entries.append(("command", f"Ran: {cmd}"[:_MAX_SUMMARY_CHARS], ()))
+        entries.append((EpisodicKind.COMMAND, f"Ran: {cmd}"[:_MAX_SUMMARY_CHARS], ()))
     for cue in cues[:10]:
-        entries.append(("note_cue", cue, ()))
+        entries.append((EpisodicKind.NOTE_CUE, cue, ()))
 
     return entries, total_redacted
 
 
 def _coerce_kind(raw: str) -> EpisodicKind:
-    if raw == "file_edit":
-        return "file_edit"
-    if raw == "command":
-        return "command"
-    return "note_cue"
+    try:
+        return EpisodicKind(raw)
+    except ValueError:
+        return EpisodicKind.NOTE_CUE
 
 
 def _normalize_utc(dt: datetime | None) -> datetime:
@@ -448,7 +452,10 @@ def list_recent_episodic(
         """
         params: list[Any] = [since_iso, now_iso]
         if workspace:
-            sql += " AND workspace = ?"
+            if os.name == "nt":
+                sql += " AND LOWER(workspace) = LOWER(?)"
+            else:
+                sql += " AND workspace = ?"
             params.append(workspace)
         sql += " ORDER BY id DESC LIMIT ?"
         params.append(max(1, min(limit, 500)))

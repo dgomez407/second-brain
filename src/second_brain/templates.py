@@ -10,12 +10,12 @@ from second_brain.security import SECRET_PATTERN_SPECS
 __all__ = [
     "AGENTS_MD_TEMPLATE",
     "DECISIONS_MD_TEMPLATE",
-    "GITIGNORE_LOCAL_INDEX_LINES",
     "GITIGNORE_TEMPLATE",
     "INDEX_MD_TEMPLATE",
     "LOG_MD_TEMPLATE",
     "MEMORY_MD_TEMPLATE",
     "NOW_MD_TEMPLATE",
+    "escape_posix_double_quoted",
     "render_pre_commit_hook",
 ]
 
@@ -43,7 +43,7 @@ AGENTS_MD_TEMPLATE = """\
 4. **Workspace Passing:** When calling `sb_*` tools from an attached code repo, pass the resolved `workspace` path provided in the session brief.
 """
 
-GITIGNORE_LOCAL_INDEX_LINES = """\
+_GITIGNORE_LOCAL_INDEX_LINES = """\
 # Second Brain rebuildable local index & runtime logs
 .second-brain/index.sqlite
 .second-brain/index.sqlite-wal
@@ -52,7 +52,7 @@ GITIGNORE_LOCAL_INDEX_LINES = """\
 """
 
 GITIGNORE_TEMPLATE = (
-    GITIGNORE_LOCAL_INDEX_LINES
+    _GITIGNORE_LOCAL_INDEX_LINES
     + """\
 
 # OS metadata
@@ -121,7 +121,7 @@ tags: ["index"]
 LOG_MD_TEMPLATE = """\
 # Vault Activity Log
 
-- {today}: Initialized Second Brain v2 vault (manifest schema v3).
+- {today}: Initialized Second Brain v2 vault (manifest schema v{schema}).
 """
 
 DECISIONS_MD_TEMPLATE = """\
@@ -139,17 +139,26 @@ tags: ["decisions", "adr"]
 """
 
 
-def render_pre_commit_hook(python_executable: str | Path) -> str:
-    """Render a standalone POSIX/Windows-safe git pre-commit guard from ``SECRET_PATTERN_SPECS``."""
-    py_posix = Path(python_executable).resolve().as_posix()
-    if any(ch in py_posix for ch in ("\n", "\r", "\x00")) or "'''" in py_posix:
-        raise SecondBrainError(f"Unsafe Python executable path for git pre-commit hook: {py_posix!r}")
-    # Embedded inside POSIX double quotes: escape \, ", $, and ` only (single quotes are literal).
-    py_sh_escaped = (
-        py_posix.replace("\\", "\\\\")
+def escape_posix_double_quoted(value: str, *, label: str = "POSIX shell path") -> str:
+    """Escape a string for safe embedding inside POSIX sh double quotes (single locality)."""
+    if any(ch in value for ch in ("\n", "\r", "\x00")):
+        raise SecondBrainError(f"{label} cannot contain newline or NUL characters: {value!r}")
+    return (
+        value.replace("\\", "\\\\")
         .replace('"', '\\"')
         .replace("$", "\\$")
         .replace("`", "\\`")
+    )
+
+
+def render_pre_commit_hook(python_executable: str | Path) -> str:
+    """Render a standalone POSIX/Windows-safe git pre-commit guard from ``SECRET_PATTERN_SPECS``."""
+    py_posix = Path(python_executable).resolve().as_posix()
+    if "'''" in py_posix:
+        raise SecondBrainError(f"Unsafe Python executable path for git pre-commit hook: {py_posix!r}")
+    py_sh_escaped = escape_posix_double_quoted(
+        py_posix,
+        label="Python executable path for git pre-commit hook",
     )
     pattern_lines = "\n".join(
         f"    ({kind!r}, re.compile({pattern!r}))," for kind, pattern in SECRET_PATTERN_SPECS
@@ -160,6 +169,7 @@ def render_pre_commit_hook(python_executable: str | Path) -> str:
         "import re\n"
         "import subprocess\n"
         "import sys\n\n"
+        "MAX_SCAN_BLOB_BYTES = 2 * 1024 * 1024\n"
         "SECRET_PATTERNS = (\n"
         f"{pattern_lines}\n"
         ")\n\n\n"
@@ -205,17 +215,29 @@ def render_pre_commit_hook(python_executable: str | Path) -> str:
         '            if not status.startswith("D"):\n'
         "                staged_files.append(path)\n\n"
         "    for path in staged_files:\n"
+        "        size_proc = subprocess.run(\n"
+        '            ["git", "cat-file", "-s", f":{path}"],\n'
+        "            capture_output=True,\n"
+        "            text=True,\n"
+        '            encoding="utf-8",\n'
+        '            errors="replace",\n'
+        "            check=False,\n"
+        "        )\n"
+        "        if size_proc.returncode != 0:\n"
+        "            continue\n"
+        "        try:\n"
+        "            if int(size_proc.stdout.strip()) > MAX_SCAN_BLOB_BYTES:\n"
+        "                continue\n"
+        "        except ValueError:\n"
+        "            continue\n"
         "        blob = subprocess.run(\n"
         '            ["git", "show", f":{path}"],\n'
         "            capture_output=True,\n"
         "            check=False,\n"
         "        )\n"
-        "        if blob.returncode != 0:\n"
+        "        if blob.returncode != 0 or b\"\\x00\" in blob.stdout[:8192]:\n"
         "            continue\n"
-        "        try:\n"
-        '            text = blob.stdout.decode("utf-8")\n'
-        "        except UnicodeDecodeError:\n"
-        "            continue\n"
+        '        text = blob.stdout.decode("utf-8", errors="replace")\n'
         "        for line_no, text_line in enumerate(text.splitlines(), start=1):\n"
         "            for kind, pat in SECRET_PATTERNS:\n"
         "                if pat.search(text_line):\n"
