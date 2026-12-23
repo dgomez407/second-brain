@@ -99,6 +99,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_cons.add_argument("--days", type=int, default=7, help="Lookback window in days (1-365).")
     p_cons.add_argument("--format", dest="out_format", choices=("md", "json"), default=None, help="Output format.")
 
+    p_build = sub.add_parser(
+        "build",
+        parents=[sub_common],
+        help="Build or verify a reproducible portable sb.pyz zipapp bundle.",
+    )
+    p_build.add_argument(
+        "output_path",
+        nargs="?",
+        default=None,
+        help="Output .pyz file or directory (default: dist/sb.pyz).",
+    )
+    p_build.add_argument(
+        "--verify",
+        action="store_true",
+        help="Verify an existing .pyz bundle and its SHA256SUMS/SHA384SUMS manifests.",
+    )
+    p_build.add_argument(
+        "--shims",
+        action="store_true",
+        help="Also write cross-platform launcher shims (sb, sb.cmd, sb.ps1) alongside sb.pyz.",
+    )
+    p_build.add_argument(
+        "--source-date-epoch",
+        type=int,
+        default=None,
+        help="Optional UTC Unix timestamp for reproducible ZIP metadata (defaults to SOURCE_DATE_EPOCH or 1980-01-01).",
+    )
+
     p_worker = sub.add_parser("_capture-worker", help=argparse.SUPPRESS)
     p_worker.add_argument("--vault", required=True)
     p_worker.add_argument("--workspace", required=True)
@@ -350,6 +378,38 @@ def _cmd_consolidate(args: argparse.Namespace, *, as_json: bool, console: Consol
     return 0
 
 
+def _cmd_build(args: argparse.Namespace, *, as_json: bool, console: Console) -> int:
+    from second_brain.packaging import build_pyz, verify_pyz
+
+    target = _parse_user_path(args.output_path) if args.output_path else None
+    if args.verify:
+        if args.shims or args.source_date_epoch is not None:
+            raise UsageError("Incompatible flags: --verify cannot be combined with --shims or --source-date-epoch.")
+        pyz_target = target if target is not None else (Path.cwd() / "dist" / "sb.pyz")
+        result = verify_pyz(pyz_target)
+        if as_json:
+            return _emit_json(result.to_dict())
+        console.pass_(
+            f"Verified {result.bundle} ({result.size_bytes} bytes, {result.module_count} modules, "
+            f"sha256={result.sha256[:12]}...)"
+        )
+        return 0
+
+    report = build_pyz(
+        target,
+        source_date_epoch=args.source_date_epoch,
+        write_shims=bool(args.shims),
+    )
+    if as_json:
+        return _emit_json(report.to_dict())
+    console.ok(f"Built portable bundle {report.bundle} ({report.size_bytes} bytes, {report.module_count} modules)")
+    console.info(f"SHA-256: {report.sha256} ({report.checksums_sha256})")
+    console.info(f"SHA-384: {report.sha384} ({report.checksums_sha384})")
+    if report.shims:
+        console.info("Launcher shims: " + ", ".join(report.shims))
+    return 0
+
+
 def _format_import_error(exc: ImportError) -> str:
     pkg_file = getattr(second_brain, "__file__", None)
     location = exc.path or (str(Path(pkg_file).resolve().parent) if isinstance(pkg_file, str) and pkg_file else None)
@@ -415,6 +475,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return _cmd_capture_worker(args)
             case "consolidate":
                 return _cmd_consolidate(args, as_json=bool(args.as_json), console=console)
+            case "build":
+                return _cmd_build(args, as_json=bool(args.as_json), console=console)
             case _:
                 raise UsageError(f"Unknown command: {args.command}")
     except UsageError as exc:

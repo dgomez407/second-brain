@@ -3,6 +3,12 @@
 All notable changes to Second Brain v2 are documented here.
 For historical v1 releases prior to the v2 architecture rewrite, see the Git history on `main`.
 
+## [2.1.2] - 2026-12-22
+
+### Added
+
+- **Reproducible Portable Zipapp Bundler (`packaging.py`, `sb build`):** Added `sb build [output-path] [--shims] [--verify] [--source-date-epoch N]` to produce byte-for-byte reproducible `sb.pyz` archives alongside `SHA256SUMS.txt`, `SHA384SUMS.txt`, and optional cross-platform launcher shims (`sb`, `sb.cmd`, `sb.ps1`) with zero external dependencies.
+
 ## [2.1.1] - 2026-12-22
 
 ### Added

@@ -196,6 +196,7 @@ Global flags accepted by interactive commands: `--json`, `--no-color`, `--ascii`
 | `sb doctor [--workspace <path>]` | Verify Python 3.14+, registry ACLs, Vault containment, Workspace resolution, and Client Adapters |
 | `sb search <query> [--workspace <path>] [--kind <k>] [--limit N] [--no-neighbors] [--hybrid]` | Search Vault notes from the terminal (`--kind` is repeatable: `note`, `project`, `playbook`, `decision`, `person`, `inbox`) |
 | `sb consolidate [--workspace <path>] [--days N] [--format md\|json]` | Emit a read-only Consolidation Digest |
+| `sb build [output-path] [--shims] [--verify] [--source-date-epoch N]` | Build or verify a byte-reproducible portable `sb.pyz` zipapp (`SHA256SUMS.txt` + `SHA384SUMS.txt`) |
 | `sb install --clients <agy,claude,codex,gemini,miniagent> [--readonly] [--command <bin>] [--target-dir <path>]` | Install or update native Client Adapters |
 | `sb mcp [--readonly]` | Run the workspace-aware stdio MCP server |
 | `sb hook <pre-invocation\|pre-tool\|stop> [--client agy\|claude]` | Lifecycle hook entry point invoked by client hook configs |
@@ -253,12 +254,16 @@ pip uninstall -y second-brain
 
 ### Option 2: Stdlib-only `zipapp` (`sb.pyz`) or direct source run
 
-If `uv` and `pip` are unavailable, Python 3.14 alone can bundle `src/` into a single portable archive—or run directly from the checkout:
+If `uv` and `pip` are unavailable, build a **byte-reproducible** single-file `sb.pyz` bundle (honoring `SOURCE_DATE_EPOCH`, with `SHA256SUMS.txt`, `SHA384SUMS.txt`, and optional cross-platform `sb` / `sb.cmd` / `sb.ps1` shims)—or run directly from the checkout:
 
 ```bash
-# Build a single-file executable archive using only the Python stdlib
-python -m zipapp src -m second_brain.cli:main -o sb.pyz
-python sb.pyz doctor
+# Build reproducible dist/sb.pyz + checksum manifests (+ optional --shims)
+sb build dist/sb.pyz --shims
+sb build dist/sb.pyz --verify
+
+# Or build directly from a raw checkout using only Python 3.14 stdlib
+PYTHONPATH=src python -m second_brain build dist/sb.pyz --shims
+python dist/sb.pyz doctor
 
 # Or run directly from the checkout (POSIX / Bash)
 PYTHONPATH=src python -m second_brain doctor
