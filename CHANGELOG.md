@@ -3,6 +3,19 @@
 All notable changes to Second Brain v2 are documented here.
 For historical v1 releases prior to the v2 architecture rewrite, see the Git history on `main`.
 
+## [2.1.1] - 2026-12-22
+
+### Added
+
+- **Package & Install Diagnostics (`doctor.py`):** Extended `sb doctor` with automated `package` self-integrity verification (imports all `second_brain.*` modules and confirms a single package root), `install` environment checks (`PYTHONPATH` and duplicate/`.venv`-shadowed `sb` binaries on `PATH`), and `uv` diagnostics (`uv.toml` syntax/placeholder validation, missing `UV_CONFIG_FILE`/`SSL_CERT_FILE`, venv-scoped `uv`, and credential-redacted index reporting).
+- **Placeholder `uv.toml`:** Added an all-commented root [`uv.toml`](uv.toml) template for custom PyPI mirrors and `native-tls = true` on corporate networks.
+
+### Fixed
+
+- **Actionable CLI `ImportError` Recovery (`cli.py`):** Catch broken or stale internal `second_brain.*` imports at the CLI boundary and report the offending module path, active `PYTHONPATH`/`VIRTUAL_ENV` context, and the exact reinstall command (`uv tool install --force --reinstall --no-cache .`).
+- **Portable Pre-Commit Hook & `sb init` Warning (`templates.py`, `vault.py`):** Enforce strict LF (`\n`) line endings and a POSIX `/bin/sh` Python 3 fallback chain (baked executable -> `python3` -> `python` -> `py -3`, skipping Windows Store stubs) in generated `.git/hooks/pre-commit` hooks; restrict `sb init`'s `user.name`/`user.email` warning hint to actual Git missing-identity errors.
+- **Wheel Lifecycle Docs (`README.md`):** Documented building (`uv build --wheel` / `pip wheel`), installing, upgrading, and uninstalling pre-built `.whl` files.
+
 ## [2.1.0] - 2026-12-22
 
 ### Added

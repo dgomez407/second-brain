@@ -1,0 +1,20 @@
+# Optional uv configuration placeholder for custom PyPI mirrors / corporate CAs.
+# All settings are commented out by default so standard installs are unaffected.
+#
+# NOTE: Second Brain has zero runtime dependencies (Python 3.14 stdlib only).
+# `uv tool install <path>` only contacts an index to fetch the `hatchling` build
+# backend when installing from source. To skip the index completely, install a
+# pre-built wheel instead:
+#   uv tool install --offline --no-index path/to/second_brain-*.whl
+#
+# Uncomment and edit below if `uv tool install <path>` needs a custom mirror or OS CA store:
+
+# [[index]]
+# url = "https://packages.example.com/simple/"
+# default = true
+
+# Use the OS native certificate store (recommended on Windows with corporate root CAs)
+# native-tls = true
+
+# Enable keyring/netrc authentication if your internal mirror requires credentials
+# keyring-provider = "subprocess"

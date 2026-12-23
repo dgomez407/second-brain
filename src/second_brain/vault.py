@@ -61,6 +61,26 @@ __all__ = [
 
 MANIFEST_SCHEMA_VERSION = 3
 
+_GIT_IDENTITY_ERROR_MARKERS: tuple[str, ...] = (
+    "author identity unknown",
+    "please tell me who you are",
+    "unable to auto-detect email address",
+    "empty ident name",
+    "user.name",
+    "user.email",
+)
+
+
+def _format_initial_commit_warning(stderr: str, stdout: str) -> str:
+    """Format an initial-commit warning, hinting about git identity only when Git reports it."""
+    detail = stderr.strip() or stdout.strip()
+    lowered = detail.lower()
+    if any(marker in lowered for marker in _GIT_IDENTITY_ERROR_MARKERS):
+        return f"Skipped initial git commit (configure git user.name and user.email): {detail}"
+    if detail:
+        return f"Skipped initial git commit: {detail}"
+    return "Skipped initial git commit (git commit returned a non-zero exit code)."
+
 
 class SemanticBackend(StrEnum):
     OLLAMA = "ollama"
@@ -346,8 +366,7 @@ def init_vault(
                     else:
                         run_git(root, ["reset", "-q", "--", *created])
                         warnings.append(
-                            "Skipped initial git commit (configure git user.name and user.email): "
-                            + (commit_proc.stderr.strip() or commit_proc.stdout.strip())
+                            _format_initial_commit_warning(commit_proc.stderr, commit_proc.stdout)
                         )
 
     return VaultInitResult(

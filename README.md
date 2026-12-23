@@ -35,7 +35,9 @@ sb doctor --workspace ~/code/my-app
 
 Restart or reload your AI harness after `sb install` so it picks up the newly registered MCP server and lifecycle hooks.
 
-To upgrade `sb` later after pulling repository updates, run `uv tool install --reinstall .` (or `uv tool install --editable .` during local development).
+To upgrade `sb` later after pulling repository updates, run `uv tool install --force --reinstall --no-cache .` (or `uv tool install --editable .` during local development), and to remove the global CLI run `uv tool uninstall second-brain` (Vault notes and `~/.second-brain/registry.json` remain untouched). You do not need to `cd` into the repository—`.` simply points `uv` at the source directory containing `pyproject.toml`, so `uv tool install /path/to/second-brain` installs `sb` globally from anywhere.
+
+> **Custom PyPI mirror / corporate CA:** If `uv tool install` needs an internal package index (to fetch the `hatchling` build backend), edit the placeholder [`uv.toml`](uv.toml) at the repo root (or pass `--default-index` / `UV_DEFAULT_INDEX` / `native-tls = true`). Alternatively, install a pre-built `.whl` to skip the package index completely (see [Offline & Air-Gapped Installation](#offline--air-gapped-installation)).
 
 ## Day-to-Day Usage in Your AI Harness
 
@@ -201,6 +203,7 @@ Global flags accepted by interactive commands: `--json`, `--no-color`, `--ascii`
 ## Troubleshooting
 
 - **`sb` is not recognized after `uv tool install .`:** Run `uv tool update-shell`, open a new terminal, and verify `sb --version`.
+- **`ImportError` or stale/shadowed `sb` binary after updating:** Run `sb doctor` to inspect package integrity, `PYTHONPATH`, duplicate `sb` binaries on `PATH` (for example, an active `.venv`), and `uv` / `uv.toml` / TLS configuration, then force a clean rebuild with `uv tool install --force --reinstall --no-cache .`.
 - **AI client does not show `sb_*` tools after `sb install`:** Restart or reload the AI client, then run `sb doctor --workspace ~/code/my-app` to confirm both the adapter config and Workspace attachment report `[PASS]`.
 - **An MCP write (`sb_checkpoint`, `sb_capture`, `sb_decide`) fails with an uncommitted-edits error:** Second Brain refuses to overwrite a target file that has unstaged/uncommitted manual edits (for example, from Obsidian or VS Code). Commit or stash your edits inside the Vault first, or set `"auto_commit": false` in `<vault>/.second-brain/config.json`.
 
@@ -214,22 +217,38 @@ Choose whichever offline deployment path fits your environment:
 
 ### Option 1: Single pre-built `.whl` (Recommended)
 
-Build once on an online machine to produce one tiny, cross-platform wheel (`second_brain-*-py3-none-any.whl`) that works on Windows, macOS, and Linux:
+[`pyproject.toml`](pyproject.toml) configures `hatchling` (`[tool.hatch.build.targets.wheel]`) to build a single tiny, cross-platform wheel (`dist/second_brain-*-py3-none-any.whl`) that works on Windows, macOS, and Linux:
 
 ```bash
-# On an online build machine
+# Build the wheel with uv
 uv build --wheel
-# Produces dist/second_brain-*-py3-none-any.whl
+
+# Or build with plain pip (add --no-build-isolation if offline with hatchling installed)
+python -m pip wheel --no-deps --wheel-dir dist .
 ```
 
-Copy that single `.whl` file to the air-gapped machine and install it with zero build backend, compiler, or network access:
+Copy that single `.whl` file to the target machine and install, upgrade, or uninstall it with zero build backend, `uv.toml`, compiler, or network access:
 
 ```bash
-# With uv (installs `sb` globally on PATH)
+# Install with uv (installs `sb` globally on PATH)
 uv tool install --offline --no-index ./second_brain-*.whl
 
-# Or with plain pip
+# Upgrade / reinstall from a newer wheel with uv
+uv tool install --force --reinstall --offline --no-index ./second_brain-*.whl
+
+# Uninstall with uv (leaves Vaults and ~/.second-brain/registry.json untouched)
+uv tool uninstall second-brain
+```
+
+```bash
+# Install with plain pip (no uv required)
 pip install --no-index --no-deps ./second_brain-*.whl
+
+# Upgrade / reinstall from a newer wheel with pip
+pip install --force-reinstall --no-index --no-deps ./second_brain-*.whl
+
+# Uninstall with pip
+pip uninstall -y second-brain
 ```
 
 ### Option 2: Stdlib-only `zipapp` (`sb.pyz`) or direct source run

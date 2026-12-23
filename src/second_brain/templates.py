@@ -228,11 +228,20 @@ def render_pre_commit_hook(python_executable: str | Path) -> str:
         'if __name__ == "__main__":\n'
         "    raise SystemExit(main())\n"
     )
-    # POSIX sh + Python 3.14 polyglot header:
-    # - `/bin/sh` executes `exec "<py>" "$0" "$@"` (handles spaces in Windows/macOS paths)
+    # POSIX sh + Python 3.14 polyglot header (strict LF line endings):
+    # - `/bin/sh` tries the baked Python path first, then falls back cleanly through
+    #   `python3` -> `python` -> `py -3` (verifying Python 3 so Windows Store stubs are skipped)
     # - `python pre-commit` and `ast.parse()` treat line 2 as a triple-quoted string literal
-    return (
+    polyglot_header = (
         "#!/bin/sh\n"
-        f"''''exec \"{py_sh_escaped}\" \"$0\" \"$@\" # '''\n"
-        f"{py_body}"
+        f"'''':; _sb_py=\"{py_sh_escaped}\"; "
+        'if [ -f "$_sb_py" ] && [ -x "$_sb_py" ]; then exec "$_sb_py" "$0" "$@"; fi; '
+        'for _sb_py in python3 python; do '
+        'if command -v "$_sb_py" >/dev/null 2>&1 '
+        '&& "$_sb_py" -c "import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)" >/dev/null 2>&1; '
+        'then exec "$_sb_py" "$0" "$@"; fi; done; '
+        'if command -v py >/dev/null 2>&1 && py -3 -c "import sys" >/dev/null 2>&1; then '
+        'exec py -3 "$0" "$@"; fi; '
+        'echo "[ERROR] Python 3 not found for Second Brain pre-commit hook." >&2; exit 1 # \'\'\'\n'
     )
+    return f"{polyglot_header}{py_body}".replace("\r\n", "\n").replace("\r", "\n")

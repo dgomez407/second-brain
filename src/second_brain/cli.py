@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 import json
+import os
 from pathlib import Path
 import sys
 from typing import TYPE_CHECKING, Any, NoReturn
 
+import second_brain
 from second_brain import __version__
 from second_brain.errors import SecondBrainError, UsageError
 
@@ -348,6 +350,24 @@ def _cmd_consolidate(args: argparse.Namespace, *, as_json: bool, console: Consol
     return 0
 
 
+def _format_import_error(exc: ImportError) -> str:
+    pkg_file = getattr(second_brain, "__file__", None)
+    location = exc.path or (str(Path(pkg_file).resolve().parent) if isinstance(pkg_file, str) and pkg_file else None)
+    hints: list[str] = []
+    if location:
+        hints.append(f"loaded from {location}")
+    if os.environ.get("PYTHONPATH", "").strip():
+        hints.append("PYTHONPATH is set")
+    if os.environ.get("VIRTUAL_ENV", "").strip():
+        hints.append("VIRTUAL_ENV is active")
+    context = f" ({'; '.join(hints)})" if hints else ""
+    return (
+        f"Broken or stale second-brain installation: {exc}{context}. "
+        "Reinstall via `uv tool install --force --reinstall --no-cache .` "
+        "or run `sb doctor` for diagnostics."
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     from second_brain.output import Console
 
@@ -400,6 +420,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except UsageError as exc:
         console.error(str(exc))
         return 2
+    except ImportError as exc:
+        if args.command != "_capture-worker":
+            console.error(_format_import_error(exc))
+        return 1
     except (SecondBrainError, OSError) as exc:
         if args.command != "_capture-worker":
             console.error(str(exc))
